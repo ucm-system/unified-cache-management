@@ -15,6 +15,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorRole,
     SupportsHMA,
 )
+from vllm.distributed.parallel_state import get_world_group
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.request import RequestStatus
@@ -33,6 +34,7 @@ from ucm.integration.vllm.ucm_connector import (
     UCMDirectConnector,
     UCMLiteConnector,
     _get_store_gc_block_size,
+    _report_pd_load_result,
     _scheduler_read_block_size,
     _use_ucm_connector_cpu_affinity,
     build_kv_hash_meta,
@@ -874,6 +876,7 @@ class UCMFAWAConnectorMetadata(KVConnectorMetadata):
     request_meta: dict[str, FAWARequestDispatchMeta] = field(default_factory=dict)
     # Preempted requests whose old dump notification can be retired.
     preempted_req_ids: set[str] = field(default_factory=set)
+    pd_handoff_req_ids: set[str] = field(default_factory=set, kw_only=True)
 
 
 @dataclass
@@ -895,6 +898,7 @@ class FAWAPendingLoad:
     tasks: list[FAWALoadTask] = field(default_factory=list)
     failed: bool = False
     successful_bytes: int = 0
+    pd_handoff: bool = False
     event_handle: int = 0
 
 
@@ -2674,9 +2678,10 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         ):
             load_event_handle = self._get_event_handle()
 
-        tasks: list[FAWALoadTask] = []
+        sync_loads: list[FAWAPendingLoad] = []
         for request_id, request in metadata.request_meta.items():
             if not request.load_keys:
+                _report_pd_load_result(self, metadata, request_id, skipped=True)
                 continue
             if request.load_async and request_id in self._pending_fawa_loads:
                 logger.warning(
@@ -2685,7 +2690,12 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 )
                 continue
 
-            pending = FAWAPendingLoad(request_id=request_id)
+            pending = FAWAPendingLoad(
+                request_id=request_id,
+                pd_handoff=request_id in metadata.pd_handoff_req_ids,
+            )
+            if not request.load_async:
+                sync_loads.append(pending)
             try:
                 if self.fa_store is None:
                     raise RuntimeError("FA store is not initialized.")
@@ -2712,7 +2722,6 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     fa_ptrs,
                     event_handle=submit_handle,
                 )
-                tasks.append(fa_task)
                 pending.tasks.append(fa_task)
 
                 if not self.window_group_ids:
@@ -2733,7 +2742,6 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     window_ptrs,
                     event_handle=submit_handle,
                 )
-                tasks.append(wa_task)
                 pending.tasks.append(wa_task)
                 if request.load_async:
                     self._pending_fawa_loads[request_id] = pending
@@ -2762,14 +2770,10 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     # load and dump blocks through the request metadata.
                     self._handle_load_err(request_id)
 
-        sync_tasks = [
-            task
-            for request_id, request in metadata.request_meta.items()
-            if not request.load_async
-            for task in tasks
-            if task.request_id == request_id
-        ]
-        self._wait_all_load_task(sync_tasks)
+        for load in sync_loads:
+            succeeded = self._wait_all_load_task(load.tasks)
+            if succeeded and not load.failed:
+                _report_pd_load_result(self, metadata, load.request_id)
 
         if load_event_handle:
             self.device.destroy_event_handle(load_event_handle)
@@ -2815,18 +2819,26 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     self._failed_fawa_loads.add(request_id)
                     self._connector_worker_meta.mark_failed(request_id)
                 else:
+                    if pending.pd_handoff:
+                        self._connector_worker_meta.mark_pd_ready(
+                            request_id, get_world_group().rank, time.time_ns()
+                        )
                     ucmmetrics.update_stats(
                         {"load_bytes_total": pending.successful_bytes}
                     )
         return finished
 
-    def _wait_all_load_task(self, tasks: list[FAWALoadTask]):
+    def _wait_all_load_task(self, tasks: list[FAWALoadTask]) -> bool:
         load_bytes = 0
+        succeeded = bool(tasks)
         for load_task in tasks:
             if self._wait_load_task(load_task):
                 load_bytes += load_task.key_count * self.file_size[load_task.label]
+            else:
+                succeeded = False
         if tasks:
             ucmmetrics.update_stats({"load_bytes_total": load_bytes})
+        return succeeded
 
     def wait_for_save(self) -> None:
         metadata = self._get_connector_metadata()

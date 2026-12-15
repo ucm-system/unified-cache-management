@@ -118,6 +118,7 @@
 import argparse
 import asyncio
 import base64
+import csv
 import functools
 import hashlib
 import heapq
@@ -132,15 +133,227 @@ import tempfile
 import threading
 import time
 import uuid
+from calendar import timegm
+from collections import defaultdict
 from collections.abc import AsyncIterator
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import datetime
+from decimal import Decimal
 from enum import Enum
 from logging.handlers import QueueHandler, QueueListener, WatchedFileHandler
 from multiprocessing.managers import BaseManager
 from pathlib import Path
 from queue import Full, Queue
 from typing import Any, cast
+
+# ---- UCM extensions: protocol, observations and offline CLI ----
+
+# Engine log formats used by the offline CSV comparison.
+
+MOONCAKE_PREFILL = re.compile(r"Delaying free of \d+ blocks for request (?P<rid>\S+)")
+SCHEDULER_RECV = re.compile(r"Finished recving KV transfer for request (?P<rid>\S+)")
+UCM_PREFILL = re.compile(
+    r"ucm_pd_prefill_done request_id=(?P<rid>\S+) ts_ns=(?P<ns>\d+)"
+)
+UCM_RANK = re.compile(
+    r"ucm_pd_sync_load_(?P<result>done|skipped) request_id=(?P<rid>\S+) "
+    r"rank=(?P<rank>\d+) ts_ns=(?P<ns>\d+)(?: workers=(?P<workers>\d+))?"
+)
+EPOCH = re.compile(r"(?<![\w.])\d{10}\.\d{3,9}(?!\d)")
+FAILED_LOAD = re.compile(
+    r"Failed to (?:transfer KV cache for|reformat KV cache after all pulls for) request (\S+?): "
+    r"|(?:Request|request) (\S+) (?:aborted\.|failed to load, skip caching|loaded an incomplete UCM block"
+    r"|async (?:load task failed|FAWA \S+ load failed)|submit (?:FAWA )?load task error)"
+)
+
+
+@dataclass(frozen=True)
+class HandoffEvent:
+    engine_id: str
+    ns: (
+        int | None
+    )  # A failed or aborted load invalidates any completion for this sample.
+    rank: int | None
+    workers: int | None = None
+    skipped: bool = False
+
+
+def parse_handoff_event(line, pattern, exact_ids=False):
+    """Return the normalized engine request key and event, or None for unrelated lines."""
+    asctime = None
+    if line.lstrip().startswith("{"):
+        # Skip unrelated scheduler DEBUG events before decoding their JSON payload.
+        if not pattern.search(line) and not FAILED_LOAD.search(line):
+            return None
+        try:
+            record = json.loads(line)
+        except ValueError:
+            return None
+        line = record.get("message", "")
+        if not isinstance(line, str):
+            return None
+        asctime = record.get("asctime")
+    match = pattern.search(line)
+    rank = workers = None
+    skipped = False
+    if match:
+        fields = match.groupdict()
+        rid = fields["rid"]
+        if "ns" in fields:
+            ns = int(fields["ns"])
+        elif isinstance(asctime, str):
+            # vLLM's built-in JSON formatter emits local time with milliseconds;
+            # the documented engine launch sets TZ=UTC on both hosts.
+            stamp = datetime.strptime(asctime, "%Y-%m-%d %H:%M:%S,%f")
+            ns = timegm(stamp.timetuple()) * 1_000_000_000 + stamp.microsecond * 1000
+        else:
+            stamp = EPOCH.search(line, 0, match.start())
+            if stamp is None:
+                raise ValueError(
+                    "missing fractional Unix timestamp; see the engine logging options in ucm_pd_disaggregation_example.md"
+                )
+            ns = int(Decimal(stamp.group()) * 1_000_000_000)
+        if "rank" in fields:
+            rank = int(fields["rank"])
+            workers = int(fields["workers"]) if fields["workers"] else None
+            skipped = fields["result"] == "skipped"
+    elif pattern in (SCHEDULER_RECV, UCM_RANK) and (failed := FAILED_LOAD.search(line)):
+        rid = failed.group(1) or failed.group(2)
+        ns = None
+    else:
+        return None
+    key = rid if exact_ids else re.sub(r"-[0-9a-f]{8}$", "", rid)
+    return key, HandoffEvent(rid, ns, rank, workers, skipped)
+
+
+def read_handoff_events(paths, pattern, exact_ids):
+    events = defaultdict(list)
+    for path in paths:
+        with path.open() as log:
+            for lineno, line in enumerate(log, 1):
+                try:
+                    parsed = parse_handoff_event(line, pattern, exact_ids)
+                except ValueError as exc:
+                    raise ValueError(f"{path}:{lineno}: {exc}") from exc
+                if parsed:
+                    key, event = parsed
+                    events[key].append(event)
+    return events
+
+
+def handoff_duration(starts, ends, ranks=None):
+    if any(e.ns is None for e in ends):
+        return None, "failed_or_aborted"
+    if len(starts) > 1 or len({e.engine_id for e in ends}) > 1:
+        return None, "ambiguous_attempts"
+    if not starts or not ends:
+        return None, "missing_prefill" if not starts else "missing_decode"
+    if len({e.rank for e in ends}) != len(ends):
+        return None, "repeated_completion"
+    if ends[0].rank is not None:
+        counts = {e.workers for e in ends}
+        if counts == {None}:
+            if ranks is None:
+                return None, "missing_worker_count"
+        elif counts != {len(ends)}:
+            return None, "rank_set_mismatch"
+        # Every worker reports, but a worker without local KV cannot set the end time.
+        ends = [e for e in ends if not e.skipped]
+        if not ends:
+            return None, "no_external_load"
+        if ranks is not None and {e.rank for e in ends} != ranks:
+            return None, "rank_set_mismatch"
+    elapsed = max(e.ns for e in ends) - starts[0].ns
+    return (elapsed / 1_000_000, "observed") if elapsed >= 0 else (None, "clock_order")
+
+
+def compare_handoff(argv: list[str]) -> None:
+    """Report stock Mooncake handoff times from engine logs, optionally alongside archived UCM timings."""
+    parser = argparse.ArgumentParser(
+        prog=f"{Path(sys.argv[0]).name} compare-handoff",
+        description=compare_handoff.__doc__,
+        epilog="Supply each log once. Add --ucm-sync for synchronous UCM logs.",
+    )
+    for option in ("mooncake-p", "mooncake-d", "ucm-p", "ucm-d"):
+        parser.add_argument(
+            f"--{option}",
+            nargs="+",
+            required=option.startswith("mooncake"),
+            type=Path,
+            default=[],
+        )
+    parser.add_argument(
+        "--ucm-sync", action="store_true", help="Compare synchronous UCM loads."
+    )
+    parser.add_argument(
+        "--ucm-sync-ranks",
+        type=int,
+        nargs="+",
+        metavar="RANK",
+        help="Expected loading ranks for legacy synchronous logs.",
+    )
+    parser.add_argument(
+        "--exact-ids",
+        action="store_true",
+        help="Use when engine request-ID randomization is disabled.",
+    )
+    args = parser.parse_args(argv)
+    ranks = set(args.ucm_sync_ranks) if args.ucm_sync_ranks else None
+    sync = args.ucm_sync or ranks is not None
+    if bool(args.ucm_p) != bool(args.ucm_d):
+        parser.error("supply --ucm-p and --ucm-d together to compare archived UCM logs")
+    if sync and not args.ucm_p:
+        parser.error("--ucm-sync and --ucm-sync-ranks require UCM logs")
+    try:
+        mp = read_handoff_events(args.mooncake_p, MOONCAKE_PREFILL, args.exact_ids)
+        md = read_handoff_events(args.mooncake_d, SCHEDULER_RECV, args.exact_ids)
+        up = read_handoff_events(args.ucm_p, UCM_PREFILL, args.exact_ids)
+        ud = read_handoff_events(
+            args.ucm_d, UCM_RANK if sync else SCHEDULER_RECV, args.exact_ids
+        )
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+
+    ids = mp.keys() | md.keys() | up.keys() | ud.keys()
+    if not ids:
+        parser.error("no handoff events found in the supplied logs")
+    writer = csv.writer(sys.stdout)
+    if not args.ucm_p:
+        writer.writerow(["request_id", "mooncake_scheduler_ms", "mooncake_status"])
+        for rid in sorted(ids):
+            ms, status = handoff_duration(mp[rid], md[rid])
+            writer.writerow([rid, f"{ms:.3f}" if ms is not None else "", status])
+        return
+    ucm_column = "ucm_sync_rank_ms" if sync else "ucm_scheduler_ms"
+    writer.writerow(
+        [
+            "request_id",
+            "mooncake_scheduler_ms",
+            ucm_column,
+            "ucm_minus_mooncake_ms",
+            "mooncake_status",
+            "ucm_status",
+        ]
+    )
+    for rid in sorted(ids):
+        moon, moon_status = handoff_duration(mp[rid], md[rid])
+        ucm, ucm_status = handoff_duration(up[rid], ud[rid], ranks)
+        diff = ucm - moon if moon is not None and ucm is not None else None
+        writer.writerow(
+            [
+                rid,
+                *[f"{ms:.3f}" if ms is not None else "" for ms in (moon, ucm, diff)],
+                moon_status,
+                ucm_status,
+            ]
+        )
+
+
+# Dispatch before importing the HTTP stack so offline analysis needs only Python.
+if __name__ == "__main__" and sys.argv[1:2] == ["compare-handoff"]:
+    raise SystemExit(compare_handoff(sys.argv[2:]))
+
 
 def ucm_config_path(config_path: str) -> str:
     """Validate the Decode engine's UCM YAML supplied by an existing launcher."""
@@ -162,6 +375,9 @@ def ucm_config_path(config_path: str) -> str:
 def parse_pd_options(parser: argparse.ArgumentParser) -> argparse.Namespace:
     parser.description = (
         "Serve P/D requests using Mooncake or UCM shared-store handoff."
+    )
+    parser.epilog = (
+        "Run '%(prog)s compare-handoff --help' for offline comparison of engine logs."
     )
     group = parser.add_argument_group("P/D handoff")
     group.add_argument(
@@ -846,6 +1062,7 @@ class SharedProxyScheduler:
         decoder_load: float,
         release_prefill_kv: bool,
         observation: tuple[str, dict[str, float]],
+        request_id: str = "",
     ) -> None:
         with self._lock:
             if release_prefill_kv:
@@ -853,6 +1070,21 @@ class SharedProxyScheduler:
             self._release_load(ServerRole.DECODE, decoder_key, decoder_load, active_tokens=True)
             self.request_num = max(0, self.request_num - 1)
         self._metrics.observe(*observation)
+        # pdprof/analysis.py:read_proxy() only understands lines shaped
+        #   pd_request_timing request_id=... kv_status=... <stage>_ms=...
+        # The online --timing-* emitters were removed from this proxy, so without
+        # this line handoff_ms / prefill_http_ms / p_response_to_d_send_ms /
+        # d_send_to_first_token_ms are all n=0 no matter how many rounds run.
+        # Only stages this process actually measured are written, so a missing
+        # key means "not observed", never zero.
+        outcome, durations = observation
+        if request_id and durations:
+            fields = [f"request_id={request_id}", "kv_status=observed"]
+            for stage in ("prefill_http", "p_response_to_d_send", "d_send_to_first_token", "ttft"):
+                seconds = durations.get(stage)
+                if seconds is not None:
+                    fields.append(f"{stage}_ms={seconds * 1000.0:.3f}")
+            logger.info("pd_request_timing %s", " ".join(fields))
 
     def render_metrics(self) -> bytes:
         return generate_latest(self._metrics.registry)
@@ -1351,7 +1583,8 @@ async def _abort_prefill_selection(
     if is_initial_request:
         status = "cancelled" if isinstance(error, asyncio.CancelledError) else "upstream_error"
         await runtime.schedule("finish_request", prefiller_key, prefiller_score, None, 0.0, release_prefill_kv=True,
-                               observation=timing.observation(status))
+                               observation=timing.observation(status),
+                               request_id=getattr(timing, "request_id", ""))
     else:
         await runtime.schedule("release_prefill_kv", prefiller_key, prefiller_score)
 
@@ -1365,6 +1598,7 @@ async def _finish_instance(runtime: WorkerRuntime, info: InstanceInfo, *, releas
         info.decoder_score,
         release_prefill_kv,
         observation=info.timing.observation(status),
+        request_id=info.request_id,
     )
     info.decoder_released = True
 

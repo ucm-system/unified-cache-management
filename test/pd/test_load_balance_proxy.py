@@ -1,4 +1,5 @@
 import asyncio
+import csv
 import json
 import os
 import signal
@@ -360,6 +361,144 @@ def running_backend(handler):
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+@pytest.mark.parametrize("mode", ["async", "sync", "legacy-sync"])
+def test_comparison_joins_engine_ids_and_rejects_incomplete_handoffs(tmp_path, mode):
+    sync = mode != "async"
+    script = tmp_path / "ucm_pd_disaggregation_example.py"
+    script.write_bytes((PD / script.name).read_bytes())
+    mp, md, up, ud = (tmp_path / name for name in ("mp", "md", "up", "ud"))
+    samples = ["ok", "missing", "retry", "failed"]
+    mp.write_text(
+        "".join(
+            f"1790000000.010000 INFO Delaying free of 4 blocks for request cmpl-{s}-0-11223344\n"
+            for s in samples
+        )
+    )
+    md.write_text(
+        "".join(
+            f"1790000000.020000 DEBUG Finished recving KV transfer for request cmpl-{s}-0-55667788\n"
+            for s in samples
+        )
+        + "ERROR Failed to transfer KV cache for request cmpl-failed-0-11223344: timeout\n"
+    )
+    up.write_text(
+        "".join(
+            f"ucm_pd_prefill_done request_id=cmpl-{s}-0-aabbccdd ts_ns=1790000000010000000\n"
+            for s in samples
+        )
+        + "ucm_pd_prefill_done request_id=cmpl-retry-0-00ff00ff ts_ns=1790000000040000000\n"
+    )
+    if sync:
+        count = " workers=2" if mode == "sync" else ""
+        ud.write_text(
+            "".join(
+                f"ucm_pd_sync_load_done request_id=cmpl-{s}-0-ff112233 rank={r} ts_ns={1790000000020000000 + r * 4000000}{count}\n"
+                for s in samples
+                for r in ([0] if s == "missing" else [1, 0])
+            )
+        )
+    else:
+        ud.write_text(
+            "".join(
+                f"1790000000.024000 DEBUG Finished recving KV transfer for request cmpl-{s}-0-ff112233\n"
+                for s in samples
+                if s != "missing"
+            )
+        )
+    args = [
+        sys.executable,
+        "-I",
+        "-S",  # The copied script can compare logs with just the standard library.
+        script,
+        "compare-handoff",
+        "--mooncake-p",
+        mp,
+        "--mooncake-d",
+        md,
+        "--ucm-p",
+        up,
+        "--ucm-d",
+        ud,
+    ]
+    if mode == "sync":
+        args.append("--ucm-sync")
+    elif mode == "legacy-sync":
+        args.extend(["--ucm-sync-ranks", "0", "1"])
+    result = subprocess.run(args, capture_output=True, text=True, check=True)
+    rows = {r["request_id"]: r for r in csv.DictReader(result.stdout.splitlines())}
+    ucm_column = "ucm_sync_rank_ms" if sync else "ucm_scheduler_ms"
+    assert rows["cmpl-ok-0"]["mooncake_scheduler_ms"] == "10.000"
+    assert rows["cmpl-ok-0"][ucm_column] == "14.000"
+    assert rows["cmpl-ok-0"]["ucm_minus_mooncake_ms"] == "4.000"
+    assert rows["cmpl-missing-0"]["ucm_status"] == (
+        "rank_set_mismatch" if sync else "missing_decode"
+    )
+    assert rows["cmpl-retry-0"]["ucm_status"] == "ambiguous_attempts"
+    assert rows["cmpl-failed-0"]["mooncake_status"] == "failed_or_aborted"
+    for key in ("missing", "retry", "failed"):
+        assert rows[f"cmpl-{key}-0"]["ucm_minus_mooncake_ms"] == ""
+
+
+def test_sync_timing_requires_every_worker_but_uses_only_actual_load_times(monkeypatch):
+    monkeypatch.syspath_prepend(str(PD))
+    import ucm_pd_disaggregation_example as proxy
+
+    def result(rank, outcome, ns, workers):
+        line = (
+            f"ucm_pd_sync_load_{outcome} request_id=r rank={rank} ts_ns={ns}{workers}"
+        )
+        return proxy.parse_handoff_event(line, proxy.UCM_RANK)[1]
+
+    start = [proxy.HandoffEvent("r", 1_000_000, None)]
+    loaded = result(4, "done", 3_000_000, " workers=2")
+    idle = result(5, "skipped", 8_000_000, " workers=2")
+    assert proxy.handoff_duration(start, [loaded]) == (None, "rank_set_mismatch")
+    assert proxy.handoff_duration(start, [idle, loaded]) == (2.0, "observed")
+    assert proxy.handoff_duration(start, [idle, idle]) == (None, "repeated_completion")
+    other_idle = result(4, "skipped", 3_000_000, " workers=2")
+    assert proxy.handoff_duration(start, [other_idle, idle]) == (
+        None,
+        "no_external_load",
+    )
+    legacy = [result(4, "done", 3_000_000, "")]
+    assert proxy.handoff_duration(start, legacy) == (None, "missing_worker_count")
+    assert proxy.handoff_duration(start, legacy, {4}) == (2.0, "observed")
+
+
+def test_offline_comparison_accepts_only_mooncake_logs(tmp_path):
+    prefill, decode = tmp_path / "p.log", tmp_path / "d.log"
+    prefill.write_text(
+        "1790000000.010 INFO Delaying free of 2 blocks for request req\n"
+    )
+    decode.write_text(
+        "1790000000.025 DEBUG Finished recving KV transfer for request req\n"
+    )
+    command = [
+        sys.executable,
+        "-I",
+        "-S",
+        PD / "ucm_pd_disaggregation_example.py",
+        "compare-handoff",
+        "--mooncake-p",
+        prefill,
+        "--mooncake-d",
+        decode,
+    ]
+    result = subprocess.run(command, check=True, capture_output=True, text=True)
+    assert list(csv.DictReader(result.stdout.splitlines())) == [
+        {
+            "request_id": "req",
+            "mooncake_scheduler_ms": "15.000",
+            "mooncake_status": "observed",
+        }
+    ]
+    partial = subprocess.run(
+        command + ["--ucm-d", decode], check=False, capture_output=True, text=True
+    )
+    assert partial.returncode != 0
+    assert "--ucm-p" in partial.stderr
 
 
 @pytest.mark.parametrize("workers,backend", [(1, "mooncake"), (2, "ucm")])

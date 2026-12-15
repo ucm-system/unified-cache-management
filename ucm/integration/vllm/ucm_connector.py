@@ -8,6 +8,7 @@ import re
 import time
 import uuid
 from collections import defaultdict
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import wraps
@@ -63,6 +64,7 @@ from ucm.integration.vllm.metrics import (
     UCMPromMetrics,
 )
 from ucm.integration.vllm.partial_tail import PartialTailBuffer
+from ucm.integration.vllm.pd_handoff_metrics import PDHandoffMetrics
 from ucm.integration.vllm.rank_consistency import RankConsistencyManager
 from ucm.integration.vllm.request_hasher import RequestHasher
 from ucm.logger import init_logger
@@ -72,6 +74,7 @@ from ucm.metrics_config import (
     consumer_enabled,
     get_vllm_connector_metric_definitions,
     load_launch_metrics_config,
+    metrics_enabled,
     setup_ucm_metrics,
 )
 from ucm.metrics_dispatcher import get_metrics_dispatcher
@@ -389,8 +392,14 @@ def _worker_publish_block_size(
     block_size: int,
     dp_rank: int,
     store_suffix: str = "",
+    *,
+    replica_size: int | None = None,
 ) -> None:
-    if dp_rank != 0 or get_world_group().rank_in_group != 0:
+    rank = get_world_group().rank_in_group
+    if replica_size is None:
+        if dp_rank != 0 or rank != 0:
+            return  # Only DP0 runs Store GC.
+    elif rank % replica_size != 0:
         return
 
     now = time.time()
@@ -455,6 +464,31 @@ class RequestMeta:
     num_token_ids: int = 0
     vllm_block_ids: list[int] = field(default_factory=list)
     token_processed: int = 0
+    is_pd_prefill: bool = field(default=False, kw_only=True)
+
+
+def _is_pd_prefill(request: "Request") -> bool:
+    params = getattr(request, "kv_transfer_params", None) or {}
+    return bool(params.get("do_remote_decode") and not params.get("do_remote_prefill"))
+
+
+def _report_pd_load_result(
+    worker, metadata, request_id: str, *, skipped: bool = False
+) -> None:
+    """Report local KV readiness, including no-work ranks needed for fan-in."""
+    if request_id not in getattr(metadata, "pd_handoff_req_ids", ()):
+        return
+    rank = get_world_group().rank
+    ready_ns = 0 if skipped else time.time_ns()
+    worker._connector_worker_meta.mark_pd_ready(request_id, rank, ready_ns)
+    if not metadata.request_meta[request_id].load_async:
+        logger.debug(
+            "ucm_pd_sync_load_%s request_id=%s rank=%d ts_ns=%d",
+            "skipped" if skipped else "done",
+            request_id,
+            rank,
+            ready_ns,
+        )
 
 
 def _record_pd_prefill_done(request: "Request", params: dict) -> int | None:
@@ -485,6 +519,7 @@ class RequestDispatchMeta:
     # Keep this keyword-only so adding the optional async flag does not change
     # positional constructor semantics for connector-specific subclasses.
     load_async: bool = field(default=False, kw_only=True)
+    is_pd_prefill: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -799,6 +834,11 @@ class KVCacheLayout:
     def block_size(self) -> int:
         # Registered tensors include only this worker's layers, including MTP.
         return int(self.tensor_size_lists.sum())
+
+    @property
+    def payload_bytes_per_block(self) -> int:
+        """Bytes in live KV slots; null slots only pad the layerwise Store schema."""
+        return int(self.tensor_size_lists[self.base_ptrs != 0].sum())
 
 
 class SharedIndexerKVCacheLayout(KVCacheLayout):
@@ -1645,6 +1685,7 @@ class MiniMaxM3KVCacheLayout(KVCacheLayout):
 class UCMConnectorMetadata(KVConnectorMetadata):
     request_meta: dict[str, RequestDispatchMeta] = field(default_factory=dict)
     preempted_req_ids: set[str] = field(default_factory=set)
+    pd_handoff_req_ids: set[str] = field(default_factory=set, kw_only=True)
 
 
 @dataclass
@@ -1663,11 +1704,12 @@ class PendingLoadTask:
     vllm_block_ids: list[int]
     submitted_at: float
     event_handle: int = 0
+    pd_handoff: bool = False
 
 
 @dataclass
 class UCMWorkerMetadata(KVConnectorWorkerMetadata):
-    """Worker-to-scheduler metadata for load failures and Dump success."""
+    """Worker results for rank consistency, load failures, and P/D KV readiness."""
 
     is_mla: bool = False
     # PP stage that produced this metadata; dump success aggregates per stage.
@@ -1680,6 +1722,13 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
     dump_succeeded_by_stage: dict[int, set[bytes]] = field(default_factory=dict)
     # Pipeline layer IDs (e.g. "pipeline/0:PosixStore") locally unhealthy on any worker.
     unhealthy_layers: set[str] = field(default_factory=set)
+    pd_ready_by_request: dict[str, dict[int, int]] = field(default_factory=dict)
+    # Worker-local blocking seconds in this engine step, reduced by max over ranks.
+    pd_prefill_save_wait_seconds: dict[str, float] = field(default_factory=dict)
+    pd_finished_prefill_requests: set[str] = field(default_factory=set)
+
+    def mark_pd_ready(self, request_id: str, rank: int, timestamp_ns: int) -> None:
+        self.pd_ready_by_request[request_id] = {rank: timestamp_ns}
 
     def mark_failed(self, req_id: str) -> None:
         """Record a failed load request from this worker."""
@@ -1693,17 +1742,29 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
         assert isinstance(other, UCMWorkerMetadata)
         assert self.is_mla == other.is_mla
 
+        for req_id, ready_by_rank in other.pd_ready_by_request.items():
+            self.pd_ready_by_request.setdefault(req_id, {}).update(ready_by_rank)
+        # Ranks wait in parallel; the slowest rank may change between chunks.
+        for req_id, elapsed in other.pd_prefill_save_wait_seconds.items():
+            self.pd_prefill_save_wait_seconds[req_id] = max(
+                self.pd_prefill_save_wait_seconds.get(req_id, 0.0), elapsed
+            )
+        self.pd_finished_prefill_requests.update(other.pd_finished_prefill_requests)
         self.load_failed_reqs.update(other.load_failed_reqs)
         self.missing_reqs.update(other.missing_reqs)
         self.missing_blocks.update(other.missing_blocks)
         self.unhealthy_layers.update(other.unhealthy_layers)
+        self._aggregate_dump_success(other)
+        return self
+
+    def _aggregate_dump_success(self, other: "UCMWorkerMetadata") -> None:
         # Every PP stage reports the same keys (data is isolated by directory),
         # so each rule below spans all stages. Stages that dump disjoint keys
         # aggregate in their own subclass (HLAWorkerMetadata).
         if not self.is_mla:
             # blocks should be dumped by all ranks
             self.dump_succeeded_blocks.intersection_update(other.dump_succeeded_blocks)
-            return self
+            return
         # Each rank dumps a slice of the blocks, so a stage is the union of its
         # ranks, while every stage holds its own layers of a block: intersect.
         by_stage = self.dump_succeeded_by_stage
@@ -1711,7 +1772,6 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
             by_stage[self.pp_rank] = set(self.dump_succeeded_blocks)
         by_stage.setdefault(other.pp_rank, set()).update(other.dump_succeeded_blocks)
         self.dump_succeeded_blocks = set.intersection(*by_stage.values())
-        return self
 
 
 class UCMDirectConnector(KVConnectorBase_V1):
@@ -1722,6 +1782,10 @@ class UCMDirectConnector(KVConnectorBase_V1):
     RankConsistencyManager. It owns StoreNotFoundError classification and
     cross-rank consistency metadata.
     """
+
+    _scheduler_block_bytes: int | None = None
+
+    _pd_prefill_requests: set[str] | None = None
 
     @staticmethod
     def _consistency_manager_enabled(launch_config: dict, is_mla: bool) -> bool:
@@ -1832,6 +1896,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
 
         self._rank_consistency = RankConsistencyManager(
             is_scheduler=role == KVConnectorRole.SCHEDULER,
+            measure_store_tasks=metrics_enabled(self.launch_config),
             use_consistency_manager=self._consistency_manager_enabled(
                 self.launch_config, self.is_mla
             ),
@@ -1855,6 +1920,12 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self._pending_load_tasks: dict[str, PendingLoadTask] = {}
         self._bound_async_load_event = 0
         self._async_load_event_refs: dict[int, int] = {}
+        if role == KVConnectorRole.WORKER:
+            ucmmetrics.update_stats({"pending_load_tasks": 0, "pending_dump_tasks": 0})
+            if metrics_enabled(self.launch_config):
+                self._pd_prefill_requests = set()
+        else:
+            self._pd_save_wait_totals: dict[str, float] = {}
         self._finished_async_load_req_ids: set[str] = set()
         self.cp_world_size = 1
         self.hash_block_size = self.block_size
@@ -1868,6 +1939,28 @@ class UCMDirectConnector(KVConnectorBase_V1):
     def max_reusable_prefix_tokens(self, total_tokens: int) -> int:
         """Token boundary after reserving the suffix vLLM must recompute."""
         return max(0, total_tokens - self._get_full_hit_recompute_tokens())
+
+    def _distinct_attention_shards(self) -> int:
+        if self.is_mla:
+            return 1
+        # Metadata already splits context shards. vLLM also replicates KV
+        # heads when the number of TP workers exceeds the model's head count.
+        parallel = self._vllm_config.parallel_config
+        tp_shards = self.tp_size // getattr(parallel, "decode_context_parallel_size", 1)
+        return min(tp_shards, self._vllm_config.model_config.get_total_num_kv_heads())
+
+    def estimate_metadata_logical_bytes(
+        self, metadata: UCMConnectorMetadata
+    ) -> tuple[int, int]:
+        """Return dispatched load/save bytes before worker-side TP replication."""
+        if not self._scheduler_block_bytes:
+            return 0, 0
+        block_bytes = self._scheduler_block_bytes * self._distinct_attention_shards()
+        loads = saves = 0
+        for request in metadata.request_meta.values():
+            loads += len(request.load_block_ids[0])
+            saves += len(request.dump_block_ids[0])  # includes a persisted tail page
+        return loads * block_bytes, saves * block_bytes
 
     def _get_full_hit_recompute_tokens(self) -> int:
         cached = getattr(self, "_recompute_tokens", None)
@@ -2011,9 +2104,14 @@ class UCMDirectConnector(KVConnectorBase_V1):
         for i, pending in enumerate(self._pending_dump_tasks):
             if pending.tail_shard == shard:
                 try:
-                    self._wait_pending_dump_task(pending)
+                    self._wait_pending_dump_task(
+                        pending, record_pd_wait=layer_id is None
+                    )
                 finally:
                     self._pending_dump_tasks.pop(i)
+                    ucmmetrics.update_stats(
+                        {"pending_dump_tasks": len(self._pending_dump_tasks)}
+                    )
                 break
         ptrs = self._tail_buffer.stage(slot, valid_tokens, local_layer)
         store_key = self._rank_store_block_ids([key])[0]
@@ -2026,7 +2124,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
             if self.enable_event_sync and event:
                 self.device.destroy_event_handle(event)
             raise
-        self._pending_dump_tasks.append(
+        self._enqueue_dump_task(
             PendingDumpTask(
                 task=task,
                 request_ids={request_id},
@@ -2083,6 +2181,11 @@ class UCMDirectConnector(KVConnectorBase_V1):
             )
             if not getattr(self, "_is_pp", False):
                 self._publish_block_size(gc_block_size)
+                if metrics_enabled(self.launch_config):
+                    # The GC size can include per-shard Store I/O padding.
+                    self._publish_logical_block_size(
+                        kv_cache_layout.payload_bytes_per_block * self.blocks_per_chunk
+                    )
             if store_shard_size != logical_shard_size:
                 logger.info(
                     "Pad Store sizes for I/O alignment: "
@@ -2127,6 +2230,10 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 )
                 logger.warning(f"Falling back to manual block_size estimate: {bs}")
             config["block_size"] = bs
+        if self._role == KVConnectorRole.SCHEDULER and metrics_enabled(
+            self.launch_config
+        ):
+            self._scheduler_block_bytes = self._read_logical_block_size()
         config["posix_gc_enable"] = self._gc_owner
         if getattr(self, "_is_pp", False):
             layer_start = self.first_layer_id
@@ -2137,6 +2244,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
             # The scheduler has no KV cache layout, so publish the layer
             # allocation with the geometry it needs to name the same directory.
             self._pp_store_sizes = {
+                "logical_block_size": (
+                    kv_cache_layout.payload_bytes_per_block * self.blocks_per_chunk
+                ),
                 "block_size": config["block_size"],
                 "shard_size": config["shard_size"],
                 "layer_start": layer_start,
@@ -2172,6 +2282,28 @@ class UCMDirectConnector(KVConnectorBase_V1):
 
     def _publish_block_size(self, block_size: int, store_suffix: str = "") -> None:
         _worker_publish_block_size(block_size, self._dp_rank, store_suffix)
+
+    def _logical_size_suffix(self, group: int | None) -> str:
+        suffix = f"logical_dp{self._dp_rank}"
+        return suffix if group is None else f"{suffix}_group{group}"
+
+    def _publish_logical_block_size(self, size: int, group: int | None = None) -> None:
+        # Each DP scheduler needs its own worker's unpadded payload geometry.
+        parallel = self._vllm_config.parallel_config
+        replica_size = (
+            parallel.tensor_parallel_size
+            * getattr(parallel, "pipeline_parallel_size", 1)
+            * getattr(parallel, "prefill_context_parallel_size", 1)
+        )
+        _worker_publish_block_size(
+            size,
+            self._dp_rank,
+            self._logical_size_suffix(group),
+            replica_size=replica_size,
+        )
+
+    def _read_logical_block_size(self, group: int | None = None) -> int | None:
+        return _scheduler_read_block_size(self._logical_size_suffix(group))
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         if has_ucm_sparse() and os.getenv("VLLM_HASH_ATTENTION") == "1":
@@ -2342,6 +2474,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
         name = self.connector_configs[0]["ucm_connector_name"]
         module_path = self.connector_configs[0].get("ucm_connector_module_path", None)
         stores = []
+        stage_logical_sizes = []
         for pp_rank in range(self._vllm_config.parallel_config.pipeline_parallel_size):
             config = copy.deepcopy(self.connector_configs[0]["ucm_connector_config"])
             config.setdefault("share_buffer_enable", self.is_mla)
@@ -2367,6 +2500,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
                     f"received keys: {list(metadata)}."
                 )
             stage_meta = dict(stage_meta)
+            stage_logical_sizes.append(stage_meta.pop("logical_block_size", 0))
             geometry_keys = ("block_size", "shard_size", "layer_start", "layer_count")
             for key, candidate in metadata.items():
                 if key[0] != pp_rank:
@@ -2404,6 +2538,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
             )
         self._pp_stores = stores
         self.store = stores[0]
+        if all(stage_logical_sizes):
+            self._scheduler_block_bytes = sum(stage_logical_sizes)
 
     def _lookup_all_stages(self, block_ids: list[bytes]) -> int:
         """Return the last prefix hit every PP stage can serve (-1 = none).
@@ -2632,6 +2768,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
             total_hit_block_num=total_hit_block_num,
             num_token_ids=len(request.all_token_ids),
             token_processed=hbm_hit_block_num * self.block_size + external_hit_tokens,
+            is_pd_prefill=_is_pd_prefill(request),
         )
 
         load_async = not self.use_layerwise and external_hit_tokens > 0
@@ -2693,6 +2830,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
             load_block_ids=(load_ucm_block_ids, load_vllm_block_ids),
             dump_block_ids=([], []),
             load_async=True,
+            is_pd_prefill=req_meta.is_pd_prefill,
         )
         self._async_load_req_ids.add(request_id)
 
@@ -2764,6 +2902,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
             (dump_ucm_block_ids, dump_vllm_block_ids),
             dump_block_start=dump_block_start,
             dump_tail_tokens=dump_tail_tokens,
+            is_pd_prefill=req_meta.is_pd_prefill,
         )
 
     def build_connector_meta(
@@ -2877,22 +3016,28 @@ class UCMDirectConnector(KVConnectorBase_V1):
             if len(dispatch_meta.dump_block_ids[0]) > 0
         )
 
+    def _add_pd_save_wait(
+        self, request_ids: Iterable[str], elapsed_seconds: float
+    ) -> None:
+        """Accumulate blocking time for producer requests on this rank and step."""
+        if self._pd_prefill_requests:
+            waits = self._connector_worker_meta.pd_prefill_save_wait_seconds
+            for request_id in self._pd_prefill_requests.intersection(request_ids):
+                waits[request_id] = waits.get(request_id, 0.0) + elapsed_seconds
+
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         metadata = self._get_connector_metadata()
         assert isinstance(metadata, UCMConnectorMetadata)
 
-        request_to_task: dict[str, Task] = {}
-        is_load = False
-        num_loaded_block = 0
-        request_to_load_blocks: dict[str, int] = {}
+        sync_tasks: dict[str, tuple[Task, int]] = {}
+        attempted_sync_load = False
+        step_start = time.monotonic()
         for request_id, request in metadata.request_meta.items():
             if len(request.load_block_ids[0]) == 0:
+                _report_pd_load_result(self, metadata, request_id, skipped=True)
                 continue
-            sync_load = not request.load_async
-            if sync_load:
-                is_load = True
-                num_loaded_block += len(request.load_block_ids[0])
-
+            if not request.load_async:
+                attempted_sync_load = True
             ucm_block_ids, vllm_block_ids = request.load_block_ids
             if self._skip_null_vllm_blocks:
                 ucm_block_ids, vllm_block_ids = _drop_null_vllm_blocks(
@@ -2901,15 +3046,10 @@ class UCMDirectConnector(KVConnectorBase_V1):
                     f"UCM load request {request_id}",
                 )
                 if len(ucm_block_ids) == 0:
-                    if sync_load:
-                        num_loaded_block -= len(request.load_block_ids[0])
+                    _report_pd_load_result(self, metadata, request_id, skipped=True)
                     if request.load_async:
                         self._finished_async_load_req_ids.add(request_id)
                     continue
-                if sync_load:
-                    num_loaded_block -= len(request.load_block_ids[0]) - len(
-                        ucm_block_ids
-                    )
             store_block_ids = self._rank_store_block_ids(ucm_block_ids)
             if request.load_async and request_id in self._pending_load_tasks:
                 logger.warning(
@@ -2943,10 +3083,13 @@ class UCMDirectConnector(KVConnectorBase_V1):
                         vllm_block_ids=list(vllm_block_ids),
                         submitted_at=time.monotonic(),
                         event_handle=event_handle,
+                        pd_handoff=request_id in metadata.pd_handoff_req_ids,
+                    )
+                    ucmmetrics.update_stats(
+                        {"pending_load_tasks": len(self._pending_load_tasks)}
                     )
                 else:
-                    request_to_task[request_id] = task
-                    request_to_load_blocks[request_id] = len(ucm_block_ids)
+                    sync_tasks[request_id] = task, len(ucm_block_ids)
             except Exception as e:
                 if event_handle:
                     self._release_async_load_event(event_handle)
@@ -2960,12 +3103,11 @@ class UCMDirectConnector(KVConnectorBase_V1):
                     + metadata.request_meta[request_id].dump_block_ids[1],
                 )
                 self._connector_worker_meta.mark_failed(request_id)
-                if sync_load:
-                    num_loaded_block -= len(ucm_block_ids)
                 if request.load_async:
                     self._finished_async_load_req_ids.add(request_id)
 
-        for request_id, task in request_to_task.items():
+        loaded_requests = loaded_blocks = 0
+        for request_id, (task, num_blocks) in sync_tasks.items():
             try:
                 self._rank_consistency.wait_load(task)
             except Exception as e:
@@ -2979,11 +3121,29 @@ class UCMDirectConnector(KVConnectorBase_V1):
                     + metadata.request_meta[request_id].dump_block_ids[1],
                 )
                 self._connector_worker_meta.mark_failed(request_id)
-                num_loaded_block -= request_to_load_blocks.get(request_id, 0)
+            else:
+                loaded_requests += 1
+                loaded_blocks += num_blocks
+                _report_pd_load_result(self, metadata, request_id)
 
-        load_bytes = num_loaded_block * self.block_data_size
-        if is_load:
-            ucmmetrics.update_stats({"load_bytes_total": load_bytes})
+        if loaded_requests:
+            self._record_completed_load(step_start, loaded_requests, loaded_blocks)
+        elif attempted_sync_load:
+            # Preserve the existing byte counter's zero baseline on an empty
+            # or failed load without recording a successful transfer duration.
+            ucmmetrics.update_stats({"load_bytes_total": 0})
+
+    def _record_completed_load(self, start: float, requests: int, blocks: int) -> None:
+        ucmmetrics.update_stats(
+            {
+                "load_duration": self._non_negative_ms(
+                    (time.monotonic() - start) * 1000
+                ),
+                "load_requests_num": requests,
+                "load_blocks_num": blocks,
+                "load_bytes_total": blocks * self.block_data_size,
+            }
+        )
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         pass
@@ -3011,6 +3171,14 @@ class UCMDirectConnector(KVConnectorBase_V1):
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
         self._release_bound_async_load_event()
         super().bind_connector_metadata(connector_metadata)
+        if self._pd_prefill_requests is not None and isinstance(
+            connector_metadata, UCMConnectorMetadata
+        ):
+            self._pd_prefill_requests.update(
+                req_id
+                for req_id, request in connector_metadata.request_meta.items()
+                if request.is_pd_prefill
+            )
         if self._needs_async_load_event(connector_metadata) and self.enable_event_sync:
             # Record after KV block initialization, before MRV2 enqueues forward.
             # If recording fails, leave the synchronization fallback at submission.
@@ -3049,23 +3217,28 @@ class UCMDirectConnector(KVConnectorBase_V1):
     ) -> None:
         pass
 
-    def _wait_pending_dump_task(self, pending_dump_task: PendingDumpTask) -> None:
+    def _enqueue_dump_task(self, pending: PendingDumpTask) -> None:
+        self._pending_dump_tasks.append(pending)
+        ucmmetrics.update_stats({"pending_dump_tasks": len(self._pending_dump_tasks)})
+
+    def _wait_pending_dump_task(
+        self, pending_dump_task: PendingDumpTask, *, record_pd_wait: bool = False
+    ) -> None:
         wait_start_ms = time.perf_counter() * 1000
         try:
             self._rank_consistency.wait_dump(pending_dump_task.task)
-            wait_end_ms = time.perf_counter() * 1000
-            stats = {}
-            if pending_dump_task.wait_for_save_start_ms > 0:
-                stats["save_duration"] = self._non_negative_ms(
-                    wait_end_ms - pending_dump_task.wait_for_save_start_ms
-                )
-            stats["save_completion_wait_duration"] = self._non_negative_ms(
-                wait_end_ms - wait_start_ms
-            )
-            if stats:
-                ucmmetrics.update_stats(stats)
         finally:
+            wait_end_ms = time.perf_counter() * 1000
+            wait_ms = self._non_negative_ms(wait_end_ms - wait_start_ms)
             self._release_dump_event_handle(pending_dump_task)
+            if record_pd_wait:
+                self._add_pd_save_wait(pending_dump_task.request_ids, wait_ms / 1000)
+        stats = {"save_completion_wait_duration": wait_ms}
+        if pending_dump_task.wait_for_save_start_ms > 0:
+            stats["save_duration"] = self._non_negative_ms(
+                wait_end_ms - pending_dump_task.wait_for_save_start_ms
+            )
+        ucmmetrics.update_stats(stats)
 
     def _release_dump_event_handle(self, pending_dump_task: PendingDumpTask) -> None:
         if (
@@ -3097,25 +3270,31 @@ class UCMDirectConnector(KVConnectorBase_V1):
                     f"wait for dump kv cache failed. {type(e).__name__}: {e}"
                 )
 
-        self._pending_dump_tasks = remaining_tasks
+        if len(remaining_tasks) != len(self._pending_dump_tasks):
+            self._pending_dump_tasks = remaining_tasks
+            ucmmetrics.update_stats({"pending_dump_tasks": len(remaining_tasks)})
 
-    def _flush_pending_dump_tasks(self, request_ids: Optional[set[str]] = None) -> None:
-        pending_dump_tasks = self._pending_dump_tasks
-        self._pending_dump_tasks = []
+    def _flush_pending_dump_tasks(
+        self, request_ids: Optional[set[str]] = None, *, record_pd_wait: bool = False
+    ) -> None:
         remaining_tasks: list[PendingDumpTask] = []
-        for pending_dump_task in pending_dump_tasks:
+        for pending_dump_task in self._pending_dump_tasks:
             if request_ids is not None and not (
                 pending_dump_task.request_ids & request_ids
             ):
                 remaining_tasks.append(pending_dump_task)
                 continue
             try:
-                self._wait_pending_dump_task(pending_dump_task)
+                self._wait_pending_dump_task(
+                    pending_dump_task, record_pd_wait=record_pd_wait
+                )
             except Exception as e:
                 logger.error_limit(
                     f"wait for dump kv cache failed. {type(e).__name__}: {e}"
                 )
-        self._pending_dump_tasks = remaining_tasks
+        if len(remaining_tasks) != len(self._pending_dump_tasks):
+            self._pending_dump_tasks = remaining_tasks
+            ucmmetrics.update_stats({"pending_dump_tasks": len(remaining_tasks)})
 
     def handle_preemptions(
         self,
@@ -3194,7 +3373,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
 
             save_bytes = num_saved_block * self.block_data_size
             ucmmetrics.update_stats({"save_bytes_total": save_bytes})
-            self._pending_dump_tasks.append(
+            self._enqueue_dump_task(
                 PendingDumpTask(
                     task=task,
                     request_ids=set(dump_request_ids),
@@ -3248,6 +3427,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
         if (
             not self._rank_consistency.enabled
             and not self._connector_worker_meta.load_failed_reqs
+            and not self._connector_worker_meta.pd_ready_by_request
+            and not self._connector_worker_meta.pd_prefill_save_wait_seconds
+            and not self._connector_worker_meta.pd_finished_prefill_requests
             and not has_health_update
         ):
             return None
@@ -3265,6 +3447,13 @@ class UCMDirectConnector(KVConnectorBase_V1):
             return
         if not isinstance(meta, UCMWorkerMetadata):
             return
+        for request_id, elapsed in meta.pd_prefill_save_wait_seconds.items():
+            self._pd_save_wait_totals[request_id] = (
+                self._pd_save_wait_totals.get(request_id, 0.0) + elapsed
+            )
+        for request_id in meta.pd_finished_prefill_requests:
+            elapsed = self._pd_save_wait_totals.pop(request_id, 0.0)
+            ucmmetrics.update_stats({"pd_prefill_save_wait_seconds": elapsed})
         if meta.unhealthy_layers != self._bypassed_layers:
             layer_ids = sorted(meta.unhealthy_layers)
             for store in self._get_stores():
@@ -3361,13 +3550,15 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 )
                 self._connector_worker_meta.mark_failed(request_id)
             else:
-                ucmmetrics.update_stats(
-                    {
-                        "load_bytes_total": len(pending.vllm_block_ids)
-                        * self.block_data_size
-                    }
+                self._record_completed_load(
+                    pending.submitted_at, 1, len(pending.vllm_block_ids)
                 )
+                if pending.pd_handoff:
+                    self._connector_worker_meta.mark_pd_ready(
+                        request_id, get_world_group().rank, time.time_ns()
+                    )
             pending_load_tasks.pop(request_id)
+            ucmmetrics.update_stats({"pending_load_tasks": len(pending_load_tasks)})
             if pending.event_handle:
                 self._release_async_load_event(pending.event_handle)
             # Failed loads also report completion so vLLM can leave
@@ -3384,23 +3575,20 @@ class UCMDirectConnector(KVConnectorBase_V1):
         async_finished_req_ids = finished_req_ids & self._async_dump_req_ids
 
         if async_finished_req_ids:
-            remaining_tasks: list[PendingDumpTask] = []
-            for pending_dump_task in self._pending_dump_tasks:
-                if pending_dump_task.request_ids & async_finished_req_ids:
-                    try:
-                        self._wait_pending_dump_task(pending_dump_task)
-                    except Exception as e:
-                        logger.error_limit(
-                            f"wait for dump kv cache failed. {type(e).__name__}: {e}"
-                        )
-                else:
-                    remaining_tasks.append(pending_dump_task)
-            self._pending_dump_tasks = remaining_tasks
+            self._flush_pending_dump_tasks(async_finished_req_ids, record_pd_wait=True)
 
         self._rank_consistency.finish_dump(async_finished_req_ids)
         self._async_dump_req_ids.difference_update(async_finished_req_ids)
-
+        self._finish_pd_prefills(finished_req_ids)
         return async_finished_req_ids or None, finished_recving or None
+
+    def _finish_pd_prefills(self, finished_req_ids: set[str]) -> None:
+        """Close producer wait accounting even when no asynchronous dump ran."""
+        if not self._pd_prefill_requests:
+            return
+        finished = finished_req_ids & self._pd_prefill_requests
+        self._connector_worker_meta.pd_finished_prefill_requests.update(finished)
+        self._pd_prefill_requests.difference_update(finished)
 
     def shutdown(self) -> None:
         if getattr(self, "_pending_load_tasks", None):
@@ -3485,7 +3673,7 @@ class UCMLayerWiseConnector(UCMDirectConnector):
                 layer_ptrs,
                 event_handle,
             )
-            self._pending_dump_tasks.append(
+            self._enqueue_dump_task(
                 PendingDumpTask(
                     task=task,
                     request_ids=set(block_ids_by_request),
@@ -3575,6 +3763,7 @@ class UCMLayerWiseConnector(UCMDirectConnector):
         metadata = self._get_connector_metadata()
         for request_id, request in metadata.request_meta.items():
             if len(request.load_block_ids[0]) == 0:
+                _report_pd_load_result(self, metadata, request_id, skipped=True)
                 continue
 
             self.need_load = True
@@ -3630,6 +3819,12 @@ class UCMLayerWiseConnector(UCMDirectConnector):
                 self._connector_worker_meta.mark_failed(request_id)
                 self._failure_req_ids.add(request_id)
             else:
+                if (
+                    request_id in getattr(metadata, "pd_handoff_req_ids", ())
+                    and current_layer_id == self.layer_ids[-1]
+                    and request_id not in self._failure_req_ids
+                ):
+                    _report_pd_load_result(self, metadata, request_id)
                 self._layerwise_load_bytes += (
                     len(metadata.request_meta[request_id].load_block_ids[0])
                     * self.kv_cache_layout.shard_size
@@ -4261,6 +4456,10 @@ class UCMLiteConnector(KVConnectorBase_V1):
 
 
 class UCMConnector(KVConnectorBase_V1, SupportsHMA):
+    _metrics_dispatcher = None
+    _pd_handoff: PDHandoffMetrics | None = None
+    _classified_prefix_requests: set[str] | None = None
+
     @classmethod
     def requires_piecewise_for_cudagraph(cls, extra_config: dict[str, Any]) -> bool:
         from ucm.integration.vllm.inference_duration_monitor_connector import (
@@ -4291,6 +4490,7 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         # capability, so bind it before any inner connector builds its hashers.
         RequestHasher.configure(getattr(vllm_config, "num_hash_lookahead_tokens", 0))
         enable_ucm_patch = os.getenv("ENABLE_UCM_PATCH")
+        self._pd_loads_this_step: set[str] = set()
 
         # PD-decode 等待兜底：记录每个请求首次进入等待的时间，超时后放弃等待、
         # 回退到 decode 本地 prefill，避免对端始终不写 KV 时请求无限 defer。
@@ -4345,6 +4545,9 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         if role == KVConnectorRole.WORKER and self._worker_rank == 0:
             logger.info(f"UCM worker rank 0 KV cache config: {kv_cache_config!r}")
         self._setup_ucm_metrics(vllm_config, role)
+        if role == KVConnectorRole.SCHEDULER and self._metrics_dispatcher is not None:
+            self._pd_handoff = PDHandoffMetrics(ucmmetrics.update_stats)
+            self._classified_prefix_requests = set()
         logger.info(f"self.launch_config: {self.launch_config}")
 
         use_lite = (
@@ -4497,6 +4700,8 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         ):
             setup_ucm_metrics(self.metrics_config)
             self._metrics_dispatcher = get_metrics_dispatcher(self.metrics_config)
+            if role == KVConnectorRole.WORKER:
+                self._metrics_dispatcher.local_worker_rank = self._worker_rank
         if (
             metrics_config_path
             and self.metrics_config
@@ -4539,6 +4744,7 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             histogram_stats,
             worker_rank=self._worker_rank,
             metric_definitions=self._vllm_metric_definitions,
+            local_worker_rank=self._metrics_dispatcher.local_worker_rank,
         )
         return None if stats.is_empty() else stats
 
@@ -4592,6 +4798,9 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             external KV cache beyond what is already computed.
         """
         params = getattr(request, "kv_transfer_params", None) or {}
+        handoff = self._pd_handoff
+        if params.get("do_remote_prefill") and handoff is not None:
+            handoff.start_lookup(request.request_id, params)
         external_hit_tokens, need_load = self.connector.get_num_new_matched_tokens(
             request, num_computed_tokens
         )
@@ -4619,12 +4828,22 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
                         request.num_prompt_tokens - matched_tokens,
                         external_hit_tokens,
                     )
-                    self._pd_wait_since.pop(request.request_id, None)
+                    self._end_pd_visibility_wait(request.request_id, "timeout", now)
+                    if handoff is not None:
+                        handoff.outcome(request.request_id, "timeout")
+                    self._record_prefix_query_outcome(request.request_id, "miss")
                     return 0, False
                 if started is None:
                     self._pd_wait_since[request.request_id] = now
+                    if handoff is not None:
+                        handoff.waiting_changed(len(self._pd_wait_since))
                 return None, False
-            self._pd_wait_since.pop(request.request_id, None)
+            external = (external_hit_tokens or 0) > 0
+            self._end_pd_visibility_wait(
+                request.request_id, "external_hit" if external else "no_external_load"
+            )
+            if handoff is not None and external:
+                handoff.visible(request.request_id)
 
         self._record_prefix_cache_token_metrics(
             request,
@@ -4632,6 +4851,17 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             external_hit_tokens,
         )
         return external_hit_tokens, need_load
+
+    def _end_pd_visibility_wait(
+        self, request_id: str, reason: str, now: float | None = None
+    ) -> None:
+        waiting = getattr(self, "_pd_wait_since", None)
+        if not waiting:
+            return
+        started = waiting.pop(request_id, None)
+        if started is not None and self._pd_handoff is not None:
+            ended = time.monotonic() if now is None else now
+            self._pd_handoff.end_defer(reason, ended - started, len(waiting))
 
     def _record_prefix_cache_token_metrics(
         self,
@@ -4650,6 +4880,21 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             max(total_tokens - gpu_hbm_hit_tokens, 0),
         )
         block_size = max(int(self.get_block_size()), 1)
+        classified = self._classified_prefix_requests
+        if classified is not None and request.request_id not in classified:
+            alignable_tokens = total_tokens // block_size * block_size
+            if isinstance(self.connector, UCMDirectConnector):
+                alignable_tokens = min(
+                    alignable_tokens,
+                    self.connector.max_reusable_prefix_tokens(total_tokens),
+                )
+            if ucm_hit_tokens == 0:
+                outcome = "miss"
+            elif gpu_hbm_hit_tokens + ucm_hit_tokens >= alignable_tokens:
+                outcome = "full_hit"
+            else:
+                outcome = "partial_hit"
+            self._record_prefix_query_outcome(request.request_id, outcome)
         ucmmetrics.update_stats(
             {
                 "total_prefix_query_tokens_total": total_tokens,
@@ -4660,6 +4905,12 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             }
         )
 
+    def _record_prefix_query_outcome(self, request_id: str, outcome: str) -> None:
+        classified = self._classified_prefix_requests
+        if classified is not None and request_id not in classified:
+            classified.add(request_id)
+            _record_counter(f"prefix_query_{outcome}_requests_total")
+
     @_record_connector_interface_duration
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
@@ -4667,7 +4918,21 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         """
         Update KVConnector state after block allocation.
         """
+        params = getattr(request, "kv_transfer_params", None)
         self.connector.update_state_after_alloc(request, blocks, num_external_tokens)
+        if params and params.get("do_remote_prefill"):
+            # A resumed request can go straight to allocation without another lookup.
+            self._end_pd_visibility_wait(
+                request.request_id,
+                "external_hit" if num_external_tokens > 0 else "no_external_load",
+            )
+            handoff = self._pd_handoff
+            if handoff is not None:
+                handoff.register(request.request_id, params)
+                if num_external_tokens > 0:
+                    self._pd_loads_this_step.add(request.request_id)
+                else:
+                    handoff.outcome(request.request_id, "no_external_load")
 
     @_record_connector_interface_duration
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
@@ -4693,12 +4958,51 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         Args:
             scheduler_output (SchedulerOutput): the scheduler output object.
         """
+        metadata = self.connector.build_connector_meta(scheduler_output)
+        if self._classified_prefix_requests is not None:
+            self._classified_prefix_requests.difference_update(
+                scheduler_output.finished_req_ids
+            )
+        if (
+            self._metrics_dispatcher is not None
+            and isinstance(metadata, UCMConnectorMetadata)
+            and metadata.request_meta
+            and isinstance(self.connector, UCMDirectConnector)
+        ):
+            load, save = self.connector.estimate_metadata_logical_bytes(metadata)
+            if load:
+                _record_counter("scheduler_load_bytes_total", load)
+            if save:
+                _record_counter("scheduler_save_bytes_total", save)
+        handoff = self._pd_handoff
         if getattr(self, "_pd_wait_since", None):
             for request_id in scheduler_output.finished_req_ids:
-                self._pd_wait_since.pop(request_id, None)
+                self._end_pd_visibility_wait(request_id, "other")
             for request_id in scheduler_output.preempted_req_ids or ():
-                self._pd_wait_since.pop(request_id, None)
-        return self.connector.build_connector_meta(scheduler_output)
+                self._end_pd_visibility_wait(request_id, "other")
+        if handoff is None:
+            return metadata
+        # A one-token D request can finish before update_connector_output
+        # processes that same step. Retire any missing worker reports here.
+        for request_id in scheduler_output.finished_req_ids:
+            handoff.retire(request_id)
+        for request_id in scheduler_output.preempted_req_ids or ():
+            handoff.preempt(request_id)
+        if self._pd_loads_this_step and hasattr(metadata, "pd_handoff_req_ids"):
+            # Only this replica reports. DCP reuses TP ranks.
+            parallel = self._vllm_config.parallel_config
+            workers = (
+                parallel.tensor_parallel_size
+                * parallel.pipeline_parallel_size
+                * getattr(parallel, "prefill_context_parallel_size", 1)
+            )
+            for request_id in self._pd_loads_this_step.intersection(
+                metadata.request_meta
+            ):
+                if handoff.expect_workers(request_id, workers):
+                    metadata.pd_handoff_req_ids.add(request_id)
+        self._pd_loads_this_step.clear()
+        return metadata
 
     @_record_connector_interface_duration
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
@@ -4797,6 +5101,27 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         """Timestamp the P handoff before delegating block release to the connector."""
         params = getattr(request, "kv_transfer_params", None) or {}
         prefill_done_ns = _record_pd_prefill_done(request, params)
+        handoff = self._pd_handoff
+        status = getattr(request, "status", None)
+        cancelled = status is not None and status == getattr(
+            RequestStatus, "FINISHED_ABORTED", None
+        )
+        self._end_pd_visibility_wait(
+            request.request_id, "cancelled" if cancelled else "other"
+        )
+        if handoff is not None:
+            if params.get("do_remote_prefill"):
+                if cancelled:
+                    handoff.register(request.request_id, params)
+                    handoff.outcome(request.request_id, "cancelled")
+                elif status in (
+                    getattr(RequestStatus, "FINISHED_ERROR", None),
+                    getattr(RequestStatus, "FINISHED_IGNORED", None),
+                ):
+                    handoff.register(request.request_id, params)
+                    handoff.outcome(request.request_id, "failed")
+            handoff.request_finished(request.request_id)
+
         result = finish(request, block_ids)
         if prefill_done_ns is None:
             return result
@@ -4839,6 +5164,12 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         return self.connector.get_transfer_results(finished_req_ids)
 
     def shutdown(self) -> None:
+        for request_id in tuple(getattr(self, "_pd_wait_since", ())):
+            self._end_pd_visibility_wait(request_id, "other")
+        if self._pd_handoff is not None:
+            self._pd_handoff.shutdown()
+        self._classified_prefix_requests = None
+        self._pd_handoff = None
         shutdown = getattr(self.connector, "shutdown", None)
         if shutdown is not None:
             shutdown()
@@ -4849,6 +5180,14 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
 
     @_record_connector_interface_duration
     def update_connector_output(self, connector_output: KVConnectorOutput):
+        handoff = self._pd_handoff
+        meta = getattr(connector_output, "kv_connector_worker_meta", None)
+        if handoff is not None and isinstance(meta, UCMWorkerMetadata):
+            for request_id in meta.load_failed_reqs:
+                self._end_pd_visibility_wait(request_id, "other")
+                handoff.outcome(request_id, "failed")
+            for request_id, ready_by_rank in meta.pd_ready_by_request.items():
+                handoff.worker_report(request_id, ready_by_rank)
         return self.connector.update_connector_output(connector_output)
 
     @_record_connector_interface_duration

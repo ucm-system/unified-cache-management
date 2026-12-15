@@ -750,6 +750,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
     def test_v41_external_load_waits_for_compute_before_submitting_copies(self):
         methods = _load_hma_methods(["start_load_kv"])
         methods["UCMFAWAConnectorMetadata"] = types.SimpleNamespace
+        methods["_report_pd_load_result"] = lambda *_args, **_kwargs: None
         for is_v41, has_hit, has_window in (
             (True, True, True),
             (True, False, True),
@@ -765,7 +766,9 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                     load_hash_end=1,
                     load_vllm_block_ids=[[1]],
                 )
-                metadata = types.SimpleNamespace(request_meta={"req": request})
+                metadata = types.SimpleNamespace(
+                    request_meta={"req": request}, pd_handoff_req_ids=set()
+                )
 
                 def submit(_request_id, kind, *_args, **_kwargs):
                     events.append((kind, _kwargs.get("event_handle")))
@@ -797,7 +800,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                     expected.append(tuple(labels))
                     expected.append(("destroy", 7))
                 else:
-                    expected = [()]
+                    expected = []
                 self.assertEqual(events, expected)
 
     def test_spec_formats_select_packed_value_scale_descriptors(self):
