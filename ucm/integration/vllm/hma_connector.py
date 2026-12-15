@@ -1053,6 +1053,10 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         )
         logger.info("Init UCM FAWA connector.")
 
+    def _supports_partial_tail(self) -> bool:
+        # FAWA restores complete hash blocks and a matching window snapshot.
+        return False
+
     def _init_fawa_request_hasher(self, vllm_config, role) -> None:
         """Keep scheduler and worker keys compatible with the upstream layout."""
         if self.is_v41_layout or self.is_ascend_layout:

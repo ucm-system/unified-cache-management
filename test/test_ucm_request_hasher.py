@@ -11,7 +11,7 @@ import ucm.integration.vllm.request_hasher as request_hasher_module
 from ucm.integration.vllm.request_hasher import RequestHasher, RequestHashError
 from ucm.integration.vllm.ucm_connector import build_kv_hash_meta
 
-_META = "model:2:bfloat16:0:sfa_c8=0:li_c8=0"
+_META = "model:2:bfloat16:0bfloat16:sfa_c8=0:li_c8=0"
 
 
 def _config():
@@ -63,7 +63,9 @@ def test_kv_meta_includes_dcp_and_layout_isolation(spec, additional, expected_su
     config.parallel_config.tensor_parallel_size = 4
     config.speculative_config = spec
     config.additional_config = additional
-    expected = "model:4:float16:1" + expected_suffix + ":dcp=1:layout=test-layout"
+    expected = (
+        "model:4:float16:1float16" + expected_suffix + ":dcp=1:layout=test-layout"
+    )
     meta = build_kv_hash_meta(config, 1)
     assert meta == expected
     assert RequestHasher(meta).seed == RequestHasher(expected).seed
@@ -224,6 +226,29 @@ def test_closure_resets_parent_and_multimodal_cursor_for_each_request():
     )
 
     assert block_hasher(request) == block_hasher(request)
+
+
+def test_partial_tail_key_includes_record_size_and_preserves_full_keys():
+    hasher = RequestHasher(_META)
+    request = _request(range(64))
+    tail = hasher.make_request_block_hasher(128, include_partial_tail=True)(request)[0]
+    other_tail = hasher.make_request_block_hasher(256, include_partial_tail=True)(
+        request
+    )[0]
+    full = hasher.make_request_block_hasher(64)(request)[0]
+    assert len({full, tail, other_tail}) == 3
+    assert hasher.make_request_block_hasher(64, include_partial_tail=True)(request) == [
+        full
+    ]
+
+
+def test_partial_tail_cannot_replace_missing_lookahead(monkeypatch):
+    monkeypatch.setattr(RequestHasher, "num_hash_lookahead_tokens", 1)
+    hasher = RequestHasher(_META).make_request_block_hasher(
+        4, include_partial_tail=True
+    )
+    assert hasher(_request(range(4))) == []
+    assert len(hasher(_request(range(5)))) == 1
 
 
 def test_partial_tail_is_not_hashed_and_new_tuple_breaks_old_keys():
