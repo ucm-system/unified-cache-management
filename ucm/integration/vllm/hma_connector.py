@@ -273,6 +273,17 @@ def _build_v41_hash_meta(
                 for t in tensors
             )
             layout_info += f":placement={placement!r}"
+    # With DCP1, FAWA gathers a complete KV replica on every PCP worker.
+    # PCP changes dump ownership only. Match a PCP1 decoder's namespace
+    # without altering the engine config or the keys of sharded layouts.
+    parallel = vllm_config.parallel_config
+    if (
+        getattr(parallel, "prefill_context_parallel_size", 1) > 1
+        and getattr(parallel, "decode_context_parallel_size", 1) == 1
+    ):
+        vllm_config = copy.copy(vllm_config)
+        vllm_config.parallel_config = copy.copy(parallel)
+        vllm_config.parallel_config.prefill_context_parallel_size = 1
     return build_kv_hash_meta(vllm_config, rank_id) + layout_info
 
 
@@ -1090,6 +1101,17 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
 
     def get_block_size(self) -> int:
         return self.hash_block_size
+
+    def max_reusable_prefix_tokens(self, total_tokens: int) -> int:
+        # A hash that needs more trailing tokens than the prompt contains
+        # will never be published by P. Do not wait for it on D.
+        reusable = max(
+            0, total_tokens - max(1, RequestHasher.num_hash_lookahead_tokens)
+        )
+        if self.is_v41_layout:
+            # V4.1 cannot resume from within a transient compressor block.
+            return reusable // self.hash_block_size * self.hash_block_size
+        return reusable
 
     def _get_mla_dump_slice(self, dump_block_start: int = 0) -> slice:
         """Select this worker's MLA records across the TP*PCP replica domain.
@@ -2238,9 +2260,19 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 indices = np.maximum(indices, 0)
                 return np.array(group_block_ids)[indices].tolist()
         # FA rows map each canonical hash block to its containing group block.
-        return np.array(group_block_ids)[
-            window_boundary_token_idx // group_meta.token_block_size
-        ].tolist()
+        # The boundary can land exactly one past the last block (e.g. when a
+        # window ends on a block boundary), which used to raise
+        # "IndexError: index N is out of bounds for axis 0 with size N" and kill
+        # the entire decode engine -- the seven sibling DP ranks then died on
+        # the next all_reduce with "Connection closed by peer".  Clamp to the
+        # last existing block instead of crashing; that is also the semantically
+        # correct mapping for a boundary sitting at the end of the last block.
+        fa_indices = window_boundary_token_idx // group_meta.token_block_size
+        if fa_indices.size and group_block_ids:
+            last = len(group_block_ids) - 1
+            if int(fa_indices.max()) > last:
+                fa_indices = np.minimum(fa_indices, last)
+        return np.array(group_block_ids)[fa_indices].tolist()
 
     def _generate_dispatch_meta(
         self,

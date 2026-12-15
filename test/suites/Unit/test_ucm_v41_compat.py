@@ -24,6 +24,7 @@ HASHER_PATH = ROOT / "ucm/integration/vllm/request_hasher.py"
 
 def _load_hash_helpers():
     namespace = {
+        "copy": copy,
         "hashlib": hashlib,
         "pickle": pickle,
         "Callable": Callable,
@@ -1160,9 +1161,9 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                 )
             ]
         )
-        # Preserve the V4.1 namespace encoding from #1507 across the refactor.
+        # Include the target KV dtype in the common prefix and the V4.1 layout.
         expected = (
-            "deepseek:1:bfloat16:0:sfa_c8=0:li_c8=0:dcp=1:layout=test-layout"
+            "deepseek:1:bfloat16:0fp8_ds_mla:sfa_c8=0:li_c8=0:dcp=1:layout=test-layout"
             ":kv_layout=v41_packed_v3:cache_dtype=fp8_ds_mla:block_size=64"
             ":compress_ratios=1,2"
             ":transfer_layout=v4:((64, True, 0, True, "
@@ -1174,6 +1175,22 @@ class UCMV41CompatibilityTest(unittest.TestCase):
             namespace["RequestHasher"](meta).seed,
             namespace["RequestHasher"](expected).seed,
         )
+
+    def test_v41_replicated_pcp_prefill_matches_pcp1_decode(self):
+        namespace = _load_hash_helpers()
+        build = namespace["_build_v41_hash_meta"]
+        kv = types.SimpleNamespace(kv_cache_groups=[])
+        prefill = _hash_config()
+        prefill.parallel_config.prefill_context_parallel_size = 4
+        decode = _hash_config()
+        self.assertEqual(build(prefill, 0, kv), build(decode, 0, kv))
+        self.assertEqual(prefill.parallel_config.prefill_context_parallel_size, 4)
+        # Sharded KV and ordinary CP connectors keep topology-specific keys.
+        common = namespace["build_kv_hash_meta"]
+        self.assertNotEqual(common(prefill, 0), common(decode, 0))
+        prefill.parallel_config.decode_context_parallel_size = 2
+        decode.parallel_config.decode_context_parallel_size = 2
+        self.assertNotEqual(build(prefill, 0, kv), build(decode, 0, kv))
 
     def test_v41_meta_requires_cache_config(self):
         namespace = _load_hash_helpers()
@@ -1864,6 +1881,8 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                     ).zeros((len(keys), 2), dtype="uint64"),
                     _get_event_handle=lambda: 1,
                     _submit_dump_task=submit,
+                    tp_size=tp_size,
+                    tp_rank=rank,
                     dump_owner_size=tp_size,
                     dump_owner_rank=rank,
                     _async_dump_req_ids=set(),

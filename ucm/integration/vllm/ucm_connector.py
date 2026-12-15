@@ -457,6 +457,22 @@ class RequestMeta:
     token_processed: int = 0
 
 
+def _record_pd_prefill_done(request: "Request", params: dict) -> int | None:
+    """Log a successful producer completion and return its timestamp for UCM relay."""
+    if (
+        not params.get("do_remote_decode")
+        or params.get("do_remote_prefill")
+        or request.status != RequestStatus.FINISHED_LENGTH_CAPPED
+    ):
+        return None
+    done_ns = time.time_ns()
+    logger.debug(
+        "ucm_pd_prefill_done request_id=%s ts_ns=%d", request.request_id, done_ns
+    )
+    # Direct-transfer connectors own their handshake in a mixed deployment.
+    return done_ns if params.get("ucm_pd_relay") is True else None
+
+
 @dataclass
 class RequestDispatchMeta:
     load_block_ids: tuple[
@@ -4582,7 +4598,12 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
 
         if params.get("do_remote_prefill"):
             matched_tokens = num_computed_tokens + (external_hit_tokens or 0)
-            target = request.num_prompt_tokens - self.get_block_size() + 1
+            if getattr(self.connector, "is_v41_layout", False) is True:
+                target = self.connector.max_reusable_prefix_tokens(
+                    request.num_prompt_tokens
+                )
+            else:
+                target = request.num_prompt_tokens - self.get_block_size() + 1
             if matched_tokens < target:
                 # 超时兜底：prefill 未写入 / 命中不足 / 请求被取消时，不能让
                 # 请求永久停留在 deferred_waiting，超时后交给 decode 本地计算。
@@ -4770,6 +4791,21 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         """
         self.connector.wait_for_save()
 
+    def _finish_request(
+        self, request: "Request", block_ids, finish
+    ) -> tuple[bool, dict[str, object] | None]:
+        """Timestamp the P handoff before delegating block release to the connector."""
+        params = getattr(request, "kv_transfer_params", None) or {}
+        prefill_done_ns = _record_pd_prefill_done(request, params)
+        result = finish(request, block_ids)
+        if prefill_done_ns is None:
+            return result
+        delay_free, transfer_params = result
+        return delay_free, {
+            **(transfer_params or {}),
+            "pd_prefill_done_unix_ns": prefill_done_ns,
+        }
+
     @_record_connector_interface_duration
     def request_finished_all_groups(
         self,
@@ -4777,10 +4813,12 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, object] | None]:
         if isinstance(self.connector, SupportsHMA):
-            return self.connector.request_finished_all_groups(request, block_ids)
-        if block_ids:
-            return self.connector.request_finished(request, block_ids[0])
-        return self.connector.request_finished(request, [])
+            return self._finish_request(
+                request, block_ids, self.connector.request_finished_all_groups
+            )
+        return self._finish_request(
+            request, block_ids[0] if block_ids else [], self.connector.request_finished
+        )
 
     @_record_connector_interface_duration
     def request_finished(
@@ -4788,7 +4826,7 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         request: "Request",
         block_ids: list[int],
     ) -> tuple[bool, dict[str, object] | None]:
-        return self.connector.request_finished(request, block_ids)
+        return self._finish_request(request, block_ids, self.connector.request_finished)
 
     @_record_connector_interface_duration
     def get_finished(

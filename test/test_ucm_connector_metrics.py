@@ -3134,6 +3134,101 @@ class RecordingEventDevice:
         self.destroyed.append(event_handle)
 
 
+@pytest.mark.parametrize("all_groups", [True, False])
+def test_pd_prefill_done_requires_normal_producer_completion(monkeypatch, all_groups):
+    log = Mock()
+    monkeypatch.setattr(ucm_connector_module, "logger", log)
+    status = SimpleNamespace(FINISHED_LENGTH_CAPPED="length")
+    monkeypatch.setattr(ucm_connector_module, "RequestStatus", status)
+    outer = object.__new__(UCMConnector)
+    outer.connector = Mock()
+    finish = outer.request_finished_all_groups if all_groups else outer.request_finished
+    for params, reason in [
+        ({}, "length"),
+        ({"do_remote_prefill": True}, "length"),
+        ({"do_remote_prefill": True, "do_remote_decode": True}, "length"),
+        ({"do_remote_decode": True}, "cancelled"),
+        ({"do_remote_decode": True}, "length"),
+    ]:
+        finish(
+            SimpleNamespace(request_id="req", kv_transfer_params=params, status=reason),
+            (),
+        )
+    log.debug.assert_called_once()
+    message, request_id, stamp = log.debug.call_args.args
+    assert message == "ucm_pd_prefill_done request_id=%s ts_ns=%d"
+    assert request_id == "req" and stamp > 0
+    log.info.assert_not_called()
+
+
+@pytest.mark.parametrize("api", ["direct", "all_groups", "all_groups_fallback"])
+@pytest.mark.parametrize(
+    "delay_free, handshake", [(False, None), (True, {"opaque": 7})]
+)
+def test_relay_prefill_returns_same_timestamp_as_log(
+    monkeypatch, api, delay_free, handshake
+):
+    log = Mock()
+    clock = Mock(return_value=12345678)
+    monkeypatch.setattr(ucm_connector_module, "logger", log)
+    monkeypatch.setattr(ucm_connector_module.time, "time_ns", clock)
+    monkeypatch.setattr(
+        ucm_connector_module,
+        "RequestStatus",
+        SimpleNamespace(FINISHED_LENGTH_CAPPED="length"),
+    )
+    outer = object.__new__(UCMConnector)
+    outer.connector = SupportsHMA() if api == "all_groups" else SimpleNamespace()
+    is_hma = api == "all_groups"
+    inner = Mock(return_value=(delay_free, handshake))
+    method = "request_finished_all_groups" if is_hma else "request_finished"
+    setattr(outer.connector, method, inner)
+    params = {"do_remote_decode": True, "ucm_pd_relay": True}
+    req = SimpleNamespace(request_id="r", status="length", kv_transfer_params=params)
+    blocks = [1, 2]
+    all_groups = (blocks, [3])
+    if api == "direct":
+        result = outer.request_finished(req, blocks)
+    else:
+        result = outer.request_finished_all_groups(req, all_groups)
+    inner.assert_called_once_with(req, all_groups if is_hma else blocks)
+    clock.assert_called_once_with()
+    log.debug.assert_called_once_with(
+        "ucm_pd_prefill_done request_id=%s ts_ns=%d", "r", 12345678
+    )
+    assert result == (
+        delay_free,
+        {**(handshake or {}), "pd_prefill_done_unix_ns": 12345678},
+    )
+    assert handshake is None or handshake == {"opaque": 7}
+    assert params == {"do_remote_decode": True, "ucm_pd_relay": True}
+
+
+@pytest.mark.parametrize(
+    "params,reason",
+    [
+        ({"do_remote_decode": True}, "length"),
+        ({"do_remote_decode": True, "ucm_pd_relay": False}, "length"),
+        ({"do_remote_decode": True, "ucm_pd_relay": True}, "cancelled"),
+        ({"do_remote_prefill": True, "ucm_pd_relay": True}, "length"),
+        ({"ucm_pd_relay": True}, "length"),
+    ],
+)
+def test_unmarked_or_unsuccessful_requests_preserve_connector_return(
+    monkeypatch, params, reason
+):
+    monkeypatch.setattr(
+        ucm_connector_module,
+        "RequestStatus",
+        SimpleNamespace(FINISHED_LENGTH_CAPPED="length"),
+    )
+    outer = object.__new__(UCMConnector)
+    original = (True, None)
+    outer.connector = SimpleNamespace(request_finished=Mock(return_value=original))
+    req = SimpleNamespace(request_id="r", status=reason, kv_transfer_params=params)
+    assert outer.request_finished(req, []) is original
+
+
 def _async_fawa_worker(has_window=True, load_async=True):
     from ucm.integration.vllm.hma_connector import (
         FAWARequestDispatchMeta,
