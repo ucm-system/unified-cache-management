@@ -1913,6 +1913,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
         request = types.SimpleNamespace(
             ucm_block_ids=[bytes([i]) for i in range(8)],
             total_hit_block_num=4,
+            pd_stage="",
             hbm_hit_block_num=0,
             token_processed=256,
             num_token_ids=512,
@@ -1982,6 +1983,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                 request = types.SimpleNamespace(
                     ucm_block_ids=[bytes([i]) for i in range(4)],
                     total_hit_block_num=2,
+                    pd_stage="",
                     hbm_hit_block_num=0,
                     token_processed=128,
                     num_token_ids=256,

@@ -27,7 +27,10 @@ def _engine_protocol():
         field=field,
         chain=chain,
         logger=Mock(),
-        RequestStatus=SimpleNamespace(WAITING_FOR_REMOTE_KVS="waiting"),
+        RequestStatus=SimpleNamespace(
+            WAITING_FOR_REMOTE_KVS="waiting", WAITING="new", PREEMPTED="preempted"
+        ),
+        KV_FETCH_COMPLETED_WAITING="completed",
     )
     for path, class_name, methods in (
         ("vllm/v1/outputs.py", "KVConnectorOutput", None),
@@ -37,10 +40,16 @@ def _engine_protocol():
             {"__init__", "aggregate"},
         ),
         ("vllm/v1/worker/gpu/kv_connector.py", "ActiveKVConnector", {"post_forward"}),
+        ("vllm/v1/core/kv_cache_manager.py", "KVCacheManager", {"allocate_slots"}),
         (
             "vllm/v1/core/sched/scheduler.py",
             "Scheduler",
-            {"_handle_failed_recving", "_handle_invalid_blocks"},
+            {
+                "_handle_failed_recving",
+                "_handle_invalid_blocks",
+                "_update_waiting_for_remote_kv",
+                "_update_from_kv_xfer_finished",
+            },
         ),
     ):
         ref = os.environ.get("VLLM_SOURCE_REF")
@@ -92,20 +101,19 @@ def test_fawa_failure_survives_worker_output_tp_aggregation_and_scheduler(recomp
         return aggregator.aggregate(outputs).kv_connector_output
 
     aggregator = engine.KVOutputAggregator(expected_finished_count=2)
-    first = list(workers[0]._load_wait_executor.futures.values())
-    second = list(workers[1]._load_wait_executor.futures.values())
-    first[0].set_exception(TimeoutError("FA timeout after drain"))
+    workers[0].fa_store.check.return_value = True
+    workers[0].fa_store.wait.side_effect = TimeoutError("FA timeout after drain")
     # WA is still writing: even the failed worker must not report completion.
     output = aggregate_step()
     assert not output.finished_recving and not output.failed_recving
-    first[1].set_result(None)
+    workers[0].wa_store.check.return_value = True
     output = aggregate_step()
     # Rank 0 has failed and drained, but rank 1 still owns its HBM buffers.
     assert not output.finished_recving and not output.failed_recving
     assert not output.invalid_block_ids
     assert aggregator._failed_recving_pending == {"req"}
-    for future in second:
-        future.set_result(None)
+    workers[1].fa_store.check.return_value = True
+    workers[1].wa_store.check.return_value = True
     output = aggregate_step()
     assert output.finished_recving == output.failed_recving == {"req"}
     assert output.invalid_block_ids == set()

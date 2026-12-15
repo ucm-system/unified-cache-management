@@ -462,6 +462,7 @@ def test_preempted_fawa_dump_cannot_send_after_receive(cancel_before_load_comple
         _pending_fawa_loads={
             "resumed": NS(
                 tasks=[NS(task="resumed load", label="FA", wait_future=store_wait)],
+                pd_stage="",
                 event_handle=3,
                 failed=False,
             )
@@ -474,6 +475,7 @@ def test_preempted_fawa_dump_cannot_send_after_receive(cancel_before_load_comple
         _connector_worker_meta=Mock(),
         device=Mock(),
     )
+    worker._release_async_load_event = Mock()
     worker._rank_consistency.wait_load.side_effect = lambda task, wait: wait()
     methods["logger"] = Mock()
     for name in method_names - {"build_connector_meta"}:

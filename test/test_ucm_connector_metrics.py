@@ -3774,6 +3774,7 @@ def _async_fawa_worker(has_window=True, load_async=True):
     connector.window_group_ids = [1] if has_window else []
     connector.file_size = {"FA": 100, "WA": 40}
     connector._pending_fawa_loads = {}
+    connector._load_wait_executor = None
     connector._last_reported_unhealthy_layers = set()
     connector.fa_store.get_unhealthy_layers = Mock(return_value=set())
     if has_window:

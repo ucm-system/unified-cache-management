@@ -21,6 +21,7 @@
 # SOFTWARE.
 
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -233,14 +234,17 @@ class RankConsistencyManager:
         self._load_task_contexts[id(task)] = (store, request_context, measurement)
         return task
 
-    def wait_load(self, task: Any) -> None:
-        """Wait for the Store task and consume its load context."""
+    def wait_load(self, task: Any, *, wait: Callable[[], Any] | None = None) -> None:
+        """Consume a Store wait (or its background result) on the worker thread."""
         task_key = id(task)
         if task_key not in self._load_task_contexts:
             raise RuntimeError("Load task was not submitted through submit_load().")
         store, request_context, measurement = self._load_task_contexts.pop(task_key)
         try:
-            store.wait(task)
+            if wait is None:
+                store.wait(task)
+            else:
+                wait()
         except Exception as error:
             if self.enabled and isinstance(error, StoreNotFoundError):
                 self._mark_load_context_missing(request_context)
