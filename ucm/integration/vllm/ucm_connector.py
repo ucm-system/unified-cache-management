@@ -4182,6 +4182,10 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         # capability, so bind it before any inner connector builds its hashers.
         RequestHasher.configure(getattr(vllm_config, "num_hash_lookahead_tokens", 0))
         enable_ucm_patch = os.getenv("ENABLE_UCM_PATCH")
+
+        # PD-decode 等待兜底：记录每个请求首次进入等待的时间，超时后放弃等待、
+        # 回退到 decode 本地 prefill，避免对端始终不写 KV 时请求无限 defer。
+        self._pd_wait_since: dict[str, float] = {}
         vllm_cpu_affinity = os.getenv("VLLM_CPU_AFFINITY")
         if enable_ucm_patch is None or vllm_cpu_affinity is None:
             logger.warning(
@@ -4221,6 +4225,9 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         ucm_config = Config(vllm_config.kv_transfer_config)
         self.engine_id = vllm_config.kv_transfer_config.engine_id.rsplit("_dp", 1)[0]
         self.launch_config = ucm_config.get_config()
+        self.pd_wait_timeout_s = float(
+            self.launch_config.get("pd_wait_timeout_s", 30.0)
+        )
         self._worker_rank = (
             get_world_group().rank
             if role == KVConnectorRole.WORKER
@@ -4475,9 +4482,36 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             the number of tokens that can be loaded from the
             external KV cache beyond what is already computed.
         """
+        params = getattr(request, "kv_transfer_params", None) or {}
         external_hit_tokens, need_load = self.connector.get_num_new_matched_tokens(
             request, num_computed_tokens
         )
+
+        if params.get("do_remote_prefill"):
+            matched_tokens = num_computed_tokens + (external_hit_tokens or 0)
+            target = request.num_prompt_tokens - self.get_block_size() + 1
+            if matched_tokens < target:
+                # 超时兜底：prefill 未写入 / 命中不足 / 请求被取消时，不能让
+                # 请求永久停留在 deferred_waiting，超时后交给 decode 本地计算。
+                now = time.monotonic()
+                started = self._pd_wait_since.get(request.request_id)
+                waited = now - started if started is not None else 0.0
+                if waited >= getattr(self, "pd_wait_timeout_s", 30.0):
+                    logger.warning(
+                        "PD wait timeout after %.1fs, fallback to local prefill: "
+                        "req=%s remaining=%d hit=%s",
+                        waited,
+                        request.request_id,
+                        request.num_prompt_tokens - matched_tokens,
+                        external_hit_tokens,
+                    )
+                    self._pd_wait_since.pop(request.request_id, None)
+                    return 0, False
+                if started is None:
+                    self._pd_wait_since[request.request_id] = now
+                return None, False
+            self._pd_wait_since.pop(request.request_id, None)
+
         self._record_prefix_cache_token_metrics(
             request,
             num_computed_tokens,
@@ -4545,6 +4579,11 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         Args:
             scheduler_output (SchedulerOutput): the scheduler output object.
         """
+        if getattr(self, "_pd_wait_since", None):
+            for request_id in scheduler_output.finished_req_ids:
+                self._pd_wait_since.pop(request_id, None)
+            for request_id in scheduler_output.preempted_req_ids or ():
+                self._pd_wait_since.pop(request_id, None)
         return self.connector.build_connector_meta(scheduler_output)
 
     @_record_connector_interface_duration

@@ -2037,6 +2037,11 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             if resumed_req_ids is None:
                 resumed_req_ids = self._resumed_req_ids = set()
             resumed_req_ids.add(request.request_id)
+
+        # D must see even short external hits when waiting for P to publish KV.
+        _pd_params = getattr(request, "kv_transfer_params", None) or {}
+        is_pd_decode = bool(_pd_params.get("do_remote_prefill"))
+
         wa_hbm_hit_block_num = num_computed_tokens // self.hash_block_size
         wa_computed_tokens = wa_hbm_hit_block_num * self.hash_block_size
 
@@ -2045,7 +2050,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         skip_external_load = request.num_tokens <= (
             wa_computed_tokens + self.load_tokens_threshold
         )
-        if skip_external_load and wa_hbm_hit_block_num <= 0:
+        if skip_external_load and wa_hbm_hit_block_num <= 0 and not is_pd_decode:
             return 0, False
 
         assert self.request_block_hasher is not None
@@ -2060,7 +2065,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
 
         # Even when no external load is worthwhile, the local-HBM prefix is a
         # cache hit and should remain hot in both FAWA backing stores.
-        if skip_external_load:
+        if skip_external_load and not is_pd_decode:
             self._prefetch_hit_key_hotness(fa_hbm_hit_keys, fa_hbm_hit_keys)
             return 0, False
 
@@ -2110,7 +2115,10 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         if not self.is_v41_layout and num_total_hit_tokens == request.num_tokens:
             external_hit_tokens = max(0, external_hit_tokens - 1)
 
-        if external_hit_blocks * self.hash_block_size <= self.load_tokens_threshold:
+        if (
+            not is_pd_decode
+            and external_hit_blocks * self.hash_block_size <= self.load_tokens_threshold
+        ):
             external_hit_tokens = 0
             num_total_hit_tokens = num_computed_tokens
             # let wa_hbm_hit_block_num equal to total_hit_block_num,so no need to load external blocks
