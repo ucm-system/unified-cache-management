@@ -202,7 +202,15 @@ def get_supported_versions() -> list[str]:
         "0.27.1",
         "0.28.0",
         "0.30.0",
+        "0.32.0",
+        "0.33.0",
+        "0.34.0",
     ]
+
+
+def pd_trace_supported(version: str) -> bool:
+    # Patch and RC builds use the same Python hooks within a release line.
+    return tuple(version.split(".")[:2]) in {("0", "32"), ("0", "33"), ("0", "34")}
 
 
 def apply_all_patches() -> None:
@@ -446,6 +454,12 @@ def apply_all_patches() -> None:
         # self-guarding (only fires when the module exists).
         import ucm.integration.vllm.patch.v0210.vllm_ascend.mamba_copy_order_patch
         import ucm.integration.vllm.patch.v0271.vllm.minimax_m3_kv_transfer_patch
+
+        if pd_trace_supported(version) and os.getenv("UCM_PD_TRACE") == "1":
+            # Also runs in a Mooncake-only Decode worker, without a UCMConnector.
+            from ucm.integration.vllm.patch.scheduler_metrics_patch import install_pd_observers
+
+            install_pd_observers()
 
         logger.info("UCM patch initialization completed!")
 

@@ -4,6 +4,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from ucm.integration.vllm.pd_handoff_metrics import PD_TRACE, pd_event
 from ucm.logger import init_logger
 from ucm.shared.metrics import ucmmetrics
 
@@ -44,6 +45,7 @@ class ParallelLoads:
         if rid not in self.errors:
             logger.error("UCM parallel P/D failed request_id=%s reason=%s", rid, reason)
             self.errors.add(rid)
+            pd_event("receive_failed", rid, outcome=reason)
             ucmmetrics.update_stats({f"pd_handoff_{reason}_total": 1})
 
     def _end_wait(self, rid):
@@ -76,9 +78,22 @@ class ParallelLoads:
         ):
             self.fail(rid, "failed")
             return None, False
+        if PD_TRACE:
+            probe = time.monotonic_ns()
         external, _ = kv.get_num_new_matched_tokens(request, local_tokens)
         local = local_tokens // size
         hit = local + external // size
+        if PD_TRACE:
+            pd_event(
+                "visibility_probe",
+                rid,
+                mono_ns=probe,
+                end_ns=time.monotonic_ns(),
+                local=local,
+                hit=hit,
+                target=target,
+                visible=hit >= target,
+            )
         now = time.monotonic()
         if hit < target and rid not in self.waiting:
             self.waiting[rid] = now
@@ -137,7 +152,19 @@ class ParallelLoads:
             if state.prefix_done is None:
                 continue
             try:
-                if not self.kv.pd_delta_visible(rid, state.hit, state.target):
+                if PD_TRACE:
+                    probe = time.monotonic_ns()
+                visible = self.kv.pd_delta_visible(rid, state.hit, state.target)
+                if PD_TRACE:
+                    pd_event(
+                        "delta_probe",
+                        rid,
+                        mono_ns=probe,
+                        end_ns=time.monotonic_ns(),
+                        visible=bool(visible),
+                        target=state.target,
+                    )
+                if not visible:
                     continue
             except Exception:
                 logger.exception("UCM delta lookup failed request_id=%s", rid)
@@ -162,6 +189,7 @@ class ParallelLoads:
                 state.prefix_ranks.update(ranks)
                 if len(state.prefix_ranks) == self.workers:
                     state.prefix_done = time.monotonic()
+                    pd_event("prefix_reported", rid, expected_ranks=self.workers)
 
         for rid in getattr(output, "finished_recving", None) or ():
             state = self.receives.pop(rid, None)
@@ -174,6 +202,9 @@ class ParallelLoads:
             meta.total_hit_block_num = state.target
             meta.token_processed = tokens
             state.request.num_computed_tokens = tokens
+            pd_event(
+                "parallel_ready", rid, stage=state.stage, expected_ranks=self.workers
+            )
             ucmmetrics.update_stats({"pd_parallel_ready_total": 1})
 
     def finish(self, rid):

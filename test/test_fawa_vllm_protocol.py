@@ -64,6 +64,10 @@ def _engine_protocol():
             n for n in ast.parse(source).body if getattr(n, "name", None) == class_name
         )
         if methods is not None:
+            if class_name == "ActiveKVConnector" and any(
+                getattr(n, "name", None) == "finalize_step" for n in cls.body
+            ):
+                methods.add("finalize_step")
             cls.bases = []
             cls.body = [n for n in cls.body if getattr(n, "name", None) in methods]
             assert {n.name for n in cls.body} == methods
@@ -142,3 +146,32 @@ def test_fawa_failure_survives_worker_output_tp_aggregation_and_scheduler(recomp
         with pytest.raises(RuntimeError, match="multiple KV cache groups"):
             scheduler._handle_invalid_blocks({10}, {})
     assert not aggregate_step().failed_recving
+
+
+def test_pd_timing_preserves_immediate_and_deferred_finalize(monkeypatch):
+    from ucm.integration.vllm.patch import scheduler_metrics_patch as patch
+
+    engine = _engine_protocol()
+    events = []
+    monkeypatch.setattr(patch, "pd_event", lambda name, rid=None, **kw: events.append((name, rid)))
+    patch._runner(engine)
+    adapter = object.__new__(engine.ActiveKVConnector)
+    adapter._disabled = False
+    adapter._pending_load_kwargs = None
+    adapter.kv_connector = connector = Mock()
+    connector.get_transfer_results.return_value = SimpleNamespace(
+        finished_recving={"req"}, finished_sending=set(), failed_recving=set()
+    )
+    connector.build_connector_worker_meta.return_value = None
+    if hasattr(adapter, "finalize_step"):
+        result = adapter.post_forward(set(), defer_finalize=True)
+        connector.wait_for_save.assert_not_called()
+        connector.clear_connector_metadata.assert_not_called()
+        adapter.finalize_step()
+        assert ("finalize_step", None) in events
+    else:
+        result = adapter.post_forward(set())
+    assert result.finished_recving == {"req"}
+    connector.wait_for_save.assert_called_once()
+    connector.clear_connector_metadata.assert_called_once()
+    assert events.count(("worker_report", "req")) == 1

@@ -3,6 +3,7 @@
 import copy
 import math
 import os
+import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -29,6 +30,7 @@ except ImportError:  # Older vLLM versions do not expose this helper.
 from ucm.integration.vllm.cache_config import configure_cache_capacity
 from ucm.integration.vllm.device import create_device
 from ucm.integration.vllm.kv_cache_metadata import export_kv_cache_metadata
+from ucm.integration.vllm.pd_handoff_metrics import PD_TRACE, pd_event, trace_context
 from ucm.integration.vllm.request_hasher import RequestHasher
 from ucm.integration.vllm.ucm_connector import (
     KVConnectorTransferResults,
@@ -895,6 +897,8 @@ class FAWALoadTask:
     submitted_at: float
     wait_future: Optional["Future"] = None
     done_ns: int = 0
+    done_mono_ns: int = 0
+    trace: dict | None = None
 
 
 @dataclass
@@ -911,6 +915,8 @@ class FAWAPendingLoad:
     started_ns: int = 0
     started_mono: float = 0.0
     store_done_ns: int = 0
+    store_done_mono_ns: int = 0
+    incomplete_stamp: bool = False
 
 
 @dataclass
@@ -922,6 +928,7 @@ class FAWADumpTask:
     task: Task
     key_count: int
     event_handle: int
+    trace: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -2529,9 +2536,15 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
     @staticmethod
     def _wait_load_and_stamp(store: UcmKVStoreBaseV1, load_task: FAWALoadTask):
         """Wait one store task on the executor thread and stamp its completion."""
+        if load_task.trace is not None:
+            load_task.trace.update(
+                wait_begin_ns=time.monotonic_ns(),
+                wait_thread_id=threading.get_native_id(),
+            )
         try:
             return store.wait(load_task.task)
         finally:
+            load_task.done_mono_ns = time.monotonic_ns()
             load_task.done_ns = time.time_ns()
 
     def _submit_load_task(
@@ -2546,6 +2559,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         """Submit one store load and retain block ids for failure reporting."""
 
         shard_indices = [0] * len(keys)
+        if PD_TRACE:
+            start = time.monotonic_ns()
         task = self._rank_consistency.submit_load(
             store,
             {request_id: keys},
@@ -2556,6 +2571,18 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             event_handle=event_handle,
         )
         return FAWALoadTask(
+            trace=(
+                dict(
+                    mono_ns=start,
+                    submit_end_ns=time.monotonic_ns(),
+                    task_id=start,
+                    group=label,
+                    blocks=len(keys),
+                    submit_step=getattr(trace_context, "step", None),
+                )
+                if PD_TRACE
+                else None
+            ),
             request_id=request_id,
             label=label,
             task=task,
@@ -2588,8 +2615,12 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
     ) -> bool:
         """Wait a load task and mark its anchor blocks invalid on failure."""
 
+        if load_task.trace is not None:
+            load_task.trace["consistency_begin_ns"] = time.monotonic_ns()
+        succeeded = False
         try:
             self._rank_consistency.wait_load(load_task.task)
+            succeeded = True
         except Exception as e:
             logger.error(
                 f"request {load_task.request_id} wait FAWA load "
@@ -2598,7 +2629,18 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             self._handle_load_err(load_task.request_id)
             return False
         finally:
+            load_task.done_mono_ns = time.monotonic_ns()
             load_task.done_ns = time.time_ns()
+            if load_task.trace is not None:
+                pd_event(
+                    "store_load",
+                    load_task.request_id,
+                    **load_task.trace,
+                    end_ns=load_task.done_mono_ns,
+                    sync=True,
+                    outcome="ok" if succeeded else "error",
+                    bytes=load_task.key_count * self.file_size[load_task.label],
+                )
         return True
 
     def get_block_ids_with_load_errors(self) -> set[int]:
@@ -2618,6 +2660,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         """Submit one store dump for FA or WA rows."""
 
         shard_indices = [0] * len(keys)
+        if PD_TRACE:
+            start = time.monotonic_ns()
         task = self._rank_consistency.submit_dump(
             store,
             block_ids_by_request,
@@ -2627,6 +2671,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             event_handle,
         )
         return FAWADumpTask(
+            trace=dict(mono_ns=start, submit_end_ns=time.monotonic_ns(), task_id=start,
+                       group=label, blocks=len(keys), bytes=len(keys) * self.file_size[label],
+                       members=list(block_ids_by_request)) if PD_TRACE else None,
             label=label,
             store=store,
             task=task,
@@ -2802,6 +2849,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     fa_ptrs,
                     event_handle=submit_handle,
                 )
+                if fa_task.trace is not None and pending.pd_stage:
+                    fa_task.trace["stage_begin_ns"] = round(pending.started_mono * 1e9)
                 pending.tasks.append(fa_task)
 
                 if not self.window_group_ids or pending.pd_stage == "prefix":
@@ -2830,6 +2879,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     f"request {request_id} submit FAWA load task "
                     f"error. {type(e).__name__}: {e}"
                 )
+                pd_event("load_submit_failed", request_id, stage=pending.pd_stage, outcome="error")
                 pending.failed = True
                 if request.load_async:
                     self._record_fawa_load_error(
@@ -2864,6 +2914,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                         thread_name_prefix="ucm-fawa-load",
                     )
                 store = self.fa_store if load_task.label == "FA" else self.wa_store
+                if load_task.trace is not None:
+                    load_task.trace["future_submit_ns"] = time.monotonic_ns()
                 load_task.wait_future = self._load_wait_executor.submit(
                     self._wait_load_and_stamp, store, load_task
                 )
@@ -2877,6 +2929,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                         for task in load.tasks
                     )
                     load.store_done_ns = max(task.done_ns for task in load.tasks)
+                    load.store_done_mono_ns = max(
+                        task.done_mono_ns for task in load.tasks
+                    )
                     self._record_pd_stage(load)
                 _report_pd_load_result(self, metadata, load.request_id)
 
@@ -2884,8 +2939,22 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             self.device.destroy_event_handle(load_event_handle)
 
     def _record_pd_stage(self, load: FAWAPendingLoad) -> None:
+        end_mono_ns = time.monotonic_ns()
         end_ns = time.time_ns()
-        store_done_ns = load.store_done_ns or end_ns
+        store_done_ns = 0 if load.incomplete_stamp else load.store_done_ns
+        started = round(load.started_mono * 1e9)
+        done = None if load.incomplete_stamp else load.store_done_mono_ns or None
+        if PD_TRACE:
+            pd_event(
+                "worker_stage",
+                load.request_id,
+                mono_ns=started,
+                end_ns=end_mono_ns,
+                stage=load.pd_stage,
+                rank=get_world_group().rank,
+                wait_return_ns=done,
+                bytes=load.successful_bytes,
+            )
         logger.info(
             "ucm_pd_load request_id=%s stage=%s rank=%d start_ns=%d store_done_ns=%d end_ns=%d bytes=%d",
             load.request_id,
@@ -2898,16 +2967,14 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         )
         if load.pd_stage != "producer":
             stage = load.pd_stage
-            store_seconds = max(store_done_ns - load.started_ns, 0) / 1e9
-            reap_seconds = max(end_ns - store_done_ns, 0) / 1e9
-            ucmmetrics.update_stats(
-                {
-                    f"pd_{stage}_load_bytes_total": load.successful_bytes,
-                    f"pd_{stage}_load_seconds": time.monotonic() - load.started_mono,
-                    f"pd_{stage}_load_store_seconds": store_seconds,
-                    f"pd_{stage}_load_reap_seconds": reap_seconds,
-                }
-            )
+            stats = {
+                f"pd_{stage}_load_bytes_total": load.successful_bytes,
+                f"pd_{stage}_load_seconds": (end_mono_ns - started) / 1e9,
+            }
+            if done is not None and started <= done <= end_mono_ns:
+                stats[f"pd_{stage}_load_store_seconds"] = (done - started) / 1e9
+                stats[f"pd_{stage}_load_reap_seconds"] = (end_mono_ns - done) / 1e9
+            ucmmetrics.update_stats(stats)
 
     def _poll_pending_fawa_loads(self, *, wait_all: bool = False) -> set[str]:
         finished = set(self._finished_async_load_req_ids)
@@ -2918,10 +2985,27 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 try:
                     if load_task.wait_future is not None:
                         if not wait_all and not load_task.wait_future.done():
+                            if load_task.trace is not None:
+                                load_task.trace["last_pending_ns"] = time.monotonic_ns()
+                                load_task.trace["last_pending_step"] = getattr(
+                                    trace_context, "step", None
+                                )
                             remaining.append(load_task)
                             continue
+                        if load_task.trace is not None:
+                            if not wait_all:
+                                load_task.trace["seen_done_ns"] = time.monotonic_ns()
+                            load_task.trace["consistency_begin_ns"] = (
+                                time.monotonic_ns()
+                            )
                         self._rank_consistency.wait_load(
                             load_task.task, wait=load_task.wait_future.result
+                        )
+                        if load_task.trace is not None:
+                            load_task.trace["consistency_end_ns"] = time.monotonic_ns()
+                        pending.incomplete_stamp |= not load_task.done_mono_ns
+                        pending.store_done_mono_ns = max(
+                            pending.store_done_mono_ns, load_task.done_mono_ns
                         )
                         pending.store_done_ns = max(
                             pending.store_done_ns, load_task.done_ns
@@ -2934,10 +3018,30 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     ):
                         remaining.append(load_task)
                         continue
-                    pending.successful_bytes += (
-                        load_task.key_count * self.file_size[load_task.label]
-                    )
+                    size = load_task.key_count * self.file_size[load_task.label]
+                    pending.successful_bytes += size
+                    if load_task.trace is not None:
+                        pd_event(
+                            "store_load",
+                            request_id,
+                            **load_task.trace,
+                            end_ns=time.monotonic_ns(),
+                            stage=pending.pd_stage,
+                            bytes=size,
+                            outcome="ok",
+                            wait_all=wait_all,
+                            wait_return_ns=load_task.done_mono_ns or None,
+                        )
                 except Exception as e:
+                    if load_task.trace is not None:
+                        pd_event(
+                            "store_load",
+                            request_id,
+                            **load_task.trace,
+                            end_ns=time.monotonic_ns(),
+                            stage=pending.pd_stage,
+                            outcome="error",
+                        )
                     pending.failed = True
                     self._record_fawa_load_error(
                         pending, "connector_load_wait_errors_total"
@@ -2950,6 +3054,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     )
             pending.tasks = remaining
             if not remaining:
+                if PD_TRACE:
+                    cleanup_start = time.monotonic_ns()
                 self._pending_fawa_loads.pop(request_id, None)
                 # Drained: the lazy WaitEvents have run; release the event.
                 if pending.event_handle:
@@ -2968,6 +3074,14 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     self._connector_worker_meta.mark_failed(request_id)
                 else:
                     if pending.pd_stage and pending.pd_stage != "cancelled":
+                        if PD_TRACE:
+                            pd_event(
+                                "worker_cleanup",
+                                request_id,
+                                stage=pending.pd_stage,
+                                mono_ns=cleanup_start,
+                                end_ns=time.monotonic_ns(),
+                            )
                         self._record_pd_stage(pending)
                     if pending.pd_handoff and pending.pd_stage != "prefix":
                         self._connector_worker_meta.mark_pd_ready(
@@ -3138,6 +3252,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 self.tp_dump_tasks.setdefault(dump_request_ids, []).append(fa_dump_task)
                 save_bytes += fa_dump_task.key_count * self.file_size["FA"]
             except Exception as e:
+                if PD_TRACE:
+                    pd_event("dump_submit_failed", members=dump_request_ids, outcome="error")
                 self.device.destroy_event_handle(event_handle)
                 logger.error(f"dump FAWA kv cache failed. {type(e).__name__}: {e}")
                 self._record_counter("connector_dump_submit_errors_total")
@@ -3156,11 +3272,27 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 self.tp_dump_tasks.setdefault(dump_request_ids, []).append(wa_dump_task)
                 save_bytes += wa_dump_task.key_count * self.file_size["WA"]
             except Exception as e:
+                if PD_TRACE:
+                    pd_event(
+                        "dump_submit_failed", members=dump_request_ids, outcome="error"
+                    )
                 self.device.destroy_event_handle(event_handle)
                 logger.error(f"dump FAWA WA kv cache failed. {type(e).__name__}: {e}")
                 self._record_counter("connector_dump_submit_errors_total")
         if fa_dump_keys or wa_dump_keys:
             ucmmetrics.update_stats({"save_bytes_total": save_bytes})
+
+    def _wait_dump(self, dump_task):
+        if not PD_TRACE or not dump_task.trace:
+            return self._rank_consistency.wait_dump(dump_task.task)
+        begin = time.monotonic_ns()
+        succeeded = False
+        try:
+            self._rank_consistency.wait_dump(dump_task.task)
+            succeeded = True
+        finally:
+            pd_event("store_dump", **dump_task.trace, wait_begin_ns=begin,
+                     end_ns=time.monotonic_ns(), outcome="ok" if succeeded else "error")
 
     def _poll_completed_dump_tasks(self) -> None:
         """Reap completed FAWA dump tasks without waiting for in-flight tasks."""
@@ -3183,7 +3315,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
 
                 if task_finished:
                     try:
-                        self._rank_consistency.wait_dump(dump_task.task)
+                        self._wait_dump(dump_task)
                     except Exception as e:
                         logger.error(
                             "Best-effort FAWA dump task failed; external cache may miss. "
@@ -3219,7 +3351,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 finished_chunk_req_ids.append(chunk_request_ids)
                 for dump_task in dump_tasks:
                     try:
-                        self._rank_consistency.wait_dump(dump_task.task)
+                        self._wait_dump(dump_task)
                     except Exception as e:
                         logger.error(
                             "Best-effort FAWA dump task failed; external cache may miss. "

@@ -1,8 +1,90 @@
 """Request-level UCM handoff observations owned by one Decode scheduler."""
 
+import atexit
+import json
+import os
+import queue
+import threading
 import time
+from functools import lru_cache
+from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any, Callable
+
+
+# Keep diagnostics independent of the Prometheus registry and request state.
+PD_TRACE = os.getenv("UCM_PD_TRACE") == "1" and os.getenv(
+    "ENABLE_UCM_PATCH", ""
+).lower() in ("1", "true")
+trace_context = threading.local()
+
+
+@lru_cache(maxsize=1)
+def _clock_domain():
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        # Linux time namespaces can give two workers different monotonic epochs.
+        return f"{boot}/{os.readlink('/proc/self/ns/time')}"
+    except OSError:
+        return None  # profiler will only subtract within one process
+
+
+def _write_events(events):
+    while (record := events.get()) is not None:
+        try:
+            line = json.dumps(record, separators=(",", ":"), allow_nan=False)
+            # The existing launchers pipe stdout to the captured engine log.
+            os.write(1, ("ucm_pd_trace " + line + "\n").encode())
+        except (OSError, TypeError, ValueError):
+            continue
+
+
+@lru_cache(maxsize=1)
+def _event_queue(pid):
+    # A forked worker has no writer thread from its parent.
+    events = queue.Queue(maxsize=8192)
+    writer = threading.Thread(
+        target=_write_events, args=(events,), daemon=True, name="ucm-pd-log"
+    )
+    writer.start()
+
+    def close():
+        if os.getpid() == pid:
+            try:
+                events.put(None, timeout=0.2)
+                writer.join(timeout=1)
+            except queue.Full:
+                pass
+
+    atexit.register(close)
+    return events
+
+
+def pd_event(event, request_id=None, *, mono_ns=None, **fields):
+    """Emit a point or a local [mono_ns, end_ns] span, never block inference."""
+    if not PD_TRACE:
+        return
+    try:
+        pid = os.getpid()
+        data = dict(
+            v=1,
+            event=event,
+            request_id=request_id,
+            pid=pid,
+            mono_ns=time.monotonic_ns() if mono_ns is None else mono_ns,
+            clock_domain=_clock_domain(),
+            thread_id=threading.get_native_id(),
+            step_id=getattr(trace_context, "step", None),
+            dp_rank=getattr(trace_context, "dp_rank", None),
+            rank=getattr(trace_context, "rank", None),
+            dropped=getattr(trace_context, "dropped", 0),
+        )
+        data.update(fields)
+        _event_queue(pid).put_nowait(data)
+        trace_context.dropped = 0
+    except Exception:
+        # Includes queue overflow and interpreter shutdown.
+        trace_context.dropped = getattr(trace_context, "dropped", 0) + 1
 
 
 PD_VISIBILITY_WAITING = "pd_visibility_waiting_requests"

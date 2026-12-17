@@ -25,6 +25,16 @@ pd_wait_timeout_s: 30
 
 显存会比串行模式更早被占用。首次命中不足开始计时，等待预算包含两端加载和 P 计算所占的重叠时段，P 的 HTTP 成功也不保证新增块已可见。按长请求的实际耗时设置超时。等待超时或加载失败会终止请求，proxy 不自动重试，D 不回退大段重算。P 的 HBM 命中部分若已从共享存储淘汰，D 也可能超时。使用 POSIX AIO 时检查进程的文件描述符上限和日志中的 `EMFILE`，并发打开大量分块文件可能导致写入失败。
 
+### 可选的逐请求计时
+
+在 vLLM 与 vLLM Ascend 0.32.x、0.33.x、0.34.x 的 P、D 环境安装包含本补丁的 UCM，使用 V2 Model Runner。两端启动前设置 `ENABLE_UCM_PATCH=1 UCM_PD_TRACE=1`，保留 vLLM 默认统计。Mooncake Hybrid 直传的 D 进程也需要加载 UCM 的导入钩子。Proxy 只需设置 `UCM_PD_TRACE=1` 并使用 `--proxy-log`。详细计时默认关闭，切换需重启服务。
+
+启动时核查 `UCM PD observing` 和 `Skipping incompatible PD observation`，采集时保存 P 和 D 标准输出的 `ucm_pd_trace` 行及 Proxy 的 `pd_request_timing`。Proxy 使用同一 HTTP worker 的时钟分别记录首个有效 SSE 到达和对外放行。引擎事件使用单调时钟，跨主机不可直接相减。诊断记录可能因缓冲区满而丢失，后续事件的 `dropped` 表示该线程自上一次成功入队以来的丢弃数。
+
+`store_done_ns` 在后台等待线程返回时记录，零值表示缺测。阶段总长与 store、reap 两项直方图使用同一组单调时钟边界。Mooncake 原日志的 took 含地址构造，可在 `mc_pull` 的 `read_begin_ns` 和 `read_end_ns` 核对同步读调用区间。
+
+单并发且只有一条正式请求时，已有 Cache、POSIX 和设备拷贝的 Prometheus 增量可用于估算该请求的累计工作量。此路径不需要开启详细计时或重编 UCM。分片并发及多 Rank 工作均可能重叠，不能将各层增量相加当作 TTFT。
+
 ### 验证是否发生重叠
 
 先用并发 1 对比串行和并行。用独立请求预先写入约 90% 的共享前缀，确认已对 D 可见，排除两端本地 HBM 命中。检查 `ucm_pd_reserve` 的 local、hit、target 和 `ucm_pd_load` 记录中的 rank、阶段、起止时间与字节数。P 为 producer，D 部分命中依次为 prefix、delta，单次加载为 full。每个阶段的字节数按 worker 实际完成的 Store 记录大小计，包含副本和对齐填充。

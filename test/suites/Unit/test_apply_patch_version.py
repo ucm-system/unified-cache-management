@@ -229,3 +229,40 @@ def test_balance_sync_patch_is_scoped_to_0300_and_0320(
     target = "ucm.integration.vllm.patch.v0300.vllm_ascend.balance_sync_kv_load_patch"
     assert (target in imported) is expected
     assert "0.30.0" in module.get_supported_versions()
+
+
+@pytest.mark.parametrize(
+    "version,enabled,trace,installed",
+    [
+        ("0.32.0", True, "1", True),
+        ("0.32.1", True, "1", True),
+        ("0.33.0rc1", True, "1", True),
+        ("0.34.0rc1", True, "1", True),
+        ("0.34.1.post1", True, "1", True),
+        ("0.35.0", True, "1", False),
+        ("0.32.0", False, "1", False),
+        ("0.32.0", True, "0", False),
+        ("0.30.0", True, "1", False),
+    ],
+)
+def test_pd_observation_requires_both_switches(version, enabled, trace, installed):
+    module, _ = _load_apply_patch_module()
+    observations = MagicMock()
+    original_import = __import__
+
+    def capture(name, *args, **kwargs):
+        if name == "ucm.integration.vllm.patch.scheduler_metrics_patch":
+            return observations
+        if name.startswith("ucm.integration.vllm.patch."):
+            return MagicMock()
+        return original_import(name, *args, **kwargs)
+
+    with (
+        patch.dict(module.os.environ, UCM_PD_TRACE=trace),
+        patch.object(module, "ENABLE_UCM_PATCH", enabled),
+        patch.object(module, "_read_vllm_version_raw", return_value=version),
+        patch.object(module, "_read_vllm_ascend_version_raw", return_value=version),
+        patch("builtins.__import__", side_effect=capture),
+    ):
+        module.apply_all_patches()
+    assert observations.install_pd_observers.call_count == int(installed)

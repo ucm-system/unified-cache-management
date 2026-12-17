@@ -328,11 +328,16 @@ def test_prefix_rank_barrier_is_independent_of_metrics(engine):
     assert e.outer.build_connector_meta(_step()).request_meta["req"].pd_stage == "delta"
 
 
-def test_actual_vllm_admission_and_resume(engine):
+def test_actual_vllm_admission_and_resume(engine, monkeypatch):
     from test_fawa_vllm_protocol import _engine_protocol
 
     e = engine
     protocol = _engine_protocol()
+    from ucm.integration.vllm.patch import scheduler_metrics_patch as patch
+    events = []
+    monkeypatch.setattr(patch, "pd_event", lambda name, rid=None, **kw: events.append((name, rid, kw)))
+    patch._observe(protocol.KVCacheManager, "allocate_slots", patch._allocate)
+    patch._scheduler(protocol)
     manager = object.__new__(protocol.KVCacheManager)
     manager.max_model_len = 1024
     manager.retained_hit_group_ids = ()
@@ -401,6 +406,8 @@ def test_actual_vllm_admission_and_resume(engine):
     manager.cache_blocks.assert_not_called()
     assert s.finished_recving_kv_req_ids == {"req"}
     s._update_waiting_for_remote_kv(e.req)
+    assert [kw["outcome"] for name, rid, kw in events if name == "allocation"] == ["retry", "ok"]
+    assert [name for name, rid, kw in events if name != "allocation"] == ["accepted", "resume"]
     manager.cache_blocks.assert_called_once_with(e.req, 512)
     assert e.req.num_tokens - e.req.num_computed_tokens == 1
 
@@ -488,3 +495,133 @@ def test_zero_hit_deadline_does_not_depend_on_readmission(engine, monkeypatch):
     clock[0] += 31
     assert not e.outer.build_connector_meta(_step()).request_meta
     assert e.scheduler.update_from_output()[0].outputs[0].finish_reason == "error"
+
+
+def test_trace_observes_wait_without_extra_poll_or_store_call(engine, monkeypatch):
+    events = []
+    monkeypatch.setattr(hma, "PD_TRACE", True)
+    monkeypatch.setattr(
+        hma, "pd_event", lambda name, rid, **kw: events.append((name, rid, kw))
+    )
+    e = engine
+    e.worker._load_wait_executor = None
+    e.worker._load_wait_workers = 2
+    e.visible.fa = e.visible.wa = 4
+    try:
+        _start(e)
+        for task in e.worker._pending_fawa_loads["req"].tasks:
+            task.wait_future.result(timeout=5)
+        assert e.worker.get_transfer_results(set()).finished_recving == {"req"}
+        tasks = [kw for name, rid, kw in events if name == "store_load"]
+        assert {t["group"] for t in tasks} == {"FA", "WA"}
+        for task in tasks:
+            assert task["mono_ns"] <= task["submit_end_ns"] <= task["future_submit_ns"]
+            assert (
+                task["future_submit_ns"]
+                <= task["wait_begin_ns"]
+                <= task["wait_return_ns"]
+            )
+            assert task["wait_return_ns"] <= task["seen_done_ns"] <= task["end_ns"]
+        (stage,) = [kw for name, rid, kw in events if name == "worker_stage"]
+        assert stage["wait_return_ns"] == max(t["wait_return_ns"] for t in tasks)
+        for store in (e.worker.fa_store, e.worker.wa_store):
+            store.check.assert_not_called()
+            store.wait.assert_called_once()
+    finally:
+        e.worker.shutdown()
+
+
+@pytest.mark.parametrize("rc", [0, -1])
+def test_pd_mooncake_observer_keeps_te_result_and_private_addresses(monkeypatch, rc):
+    from queue import Queue
+    from ucm.integration.vllm.patch import scheduler_metrics_patch as patch
+
+    events = []
+    monkeypatch.setattr(
+        patch, "pd_event", lambda event, *args, **kw: events.append((event, kw))
+    )
+
+    class Receiver:
+        def __init__(self, engine):
+            self.engine = engine
+            self.tp_rank = 0
+            self.request_queue = Queue()
+
+        def _submit_request(self, request_data):
+            return self._handle_request(request_data)
+
+        def _handle_request(self, req_meta):
+            return self._transfer_kv_cache_all_groups(req_meta)
+
+        def _transfer_kv_cache_all_groups(self, req_meta):
+            return self.engine.batch_transfer_sync_read("peer", [111], [222], [64, 128])
+
+    mod = NS(
+        KVCacheRecvingThread=Receiver,
+        KVCacheTaskTracker=NS(),
+        MooncakeConnectorWorker=NS(),
+        MooncakeConnector=NS(),
+    )
+    patch._mooncake(mod)
+    patch._mooncake(mod)
+    engine = Mock()
+    engine.batch_transfer_sync_read.return_value = rc
+    receiver = Receiver(engine)
+    receiver.request_queue.put(
+        dict(request_id="local", remote_request_id="remote", local_block_ids=[[1]])
+    )
+    assert receiver._submit_request(receiver.request_queue.get()) == rc
+    engine.batch_transfer_sync_read.assert_called_once_with(
+        "peer", [111], [222], [64, 128]
+    )
+    (entry,) = [kw for event, kw in events if event == "mc_pull"]
+    assert entry["remote_request_id"] == "remote" and entry["request_id"] == "local"
+    assert entry["submitted_bytes"] == 192 and entry["segments"] == 2
+    assert entry.get("bytes") == (192 if rc == 0 else None)
+    assert entry["mono_ns"] <= entry["dequeue_ns"] <= entry["task_start_ns"]
+    assert entry["read_begin_ns"] <= entry["read_end_ns"] <= entry["end_ns"]
+    assert all(not isinstance(value, list) for value in entry.values())
+
+
+def test_pd_trace_ascend_hybrid_transfer_from_source(monkeypatch):
+    """Exercise the installed release's exact list builder, without an NPU."""
+    import ast
+    import os
+    import subprocess
+    import threading
+    import time
+    from pathlib import Path
+
+    from ucm.integration.vllm.patch import scheduler_metrics_patch as patch
+
+    root = os.getenv("VLLM_ASCEND_SOURCE_DIR")
+    if not root:
+        pytest.skip("set VLLM_ASCEND_SOURCE_DIR for the Ascend connector protocol")
+    path = "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_hybrid_connector.py"
+    ref = os.getenv("VLLM_ASCEND_SOURCE_REF")
+    source = (subprocess.check_output(["git", "-C", root, "show", f"{ref}:{path}"], text=True)
+              if ref else (Path(root) / path).read_text())
+    cls = next(n for n in ast.parse(source).body if getattr(n, "name", None) == "KVCacheRecvingThread")
+    methods = {n.name: n for n in cls.body if isinstance(n, ast.FunctionDef)}
+    assert {"_submit_request", "_handle_request", "_transfer_kv_cache_all_groups",
+            "_mark_request_task_done", "_send_done_recv_signal"} <= methods.keys()
+    mod = ast.parse("from __future__ import annotations")
+    mod.body.append(methods["_transfer_kv_cache_all_groups"])
+    namespace = dict(time=time, logger=Mock(), get_ip=lambda: "local", MambaSpec=type("MambaSpec", (), {}),
+                     group_concurrent_contiguous=lambda r, l: ([r], [l]))
+    exec(compile(mod, path, "exec"), namespace)
+    engine = Mock()
+    engine.batch_transfer_sync_read.return_value = 0
+    receiver = NS(engine=patch._ObservedReader(engine), tp_rank=0, _prefill_pp_size=1,
+                  remote_metadata_lock=threading.Lock(), local_engine_id="d", local_handshake_port=1,
+                  kv_caches_base_addr={"p": {2: [2048]}, "d": {1: [4096]}},
+                  remote_te_port={"p": {2: 123}}, block_len_per_addr=[256],
+                  block_stride_per_addr=[256], addr_group_idx=[], hma_group_size=1, kv_cache_specs=[None])
+    meta = dict(request_id="local", remote_request_id="remote", remote_engine_id="p",
+                remote_host="host", remote_handshake_port=2, remote_block_ids=[[0, 1]],
+                local_block_ids=[[1, 2]])
+    monkeypatch.setattr(patch.trace_context, "pull", {}, raising=False)
+    namespace["_transfer_kv_cache_all_groups"](receiver, meta)
+    assert patch.trace_context.pull["bytes"] == 512
+    assert patch.trace_context.pull["segments"] == 1
+    engine.batch_transfer_sync_read.assert_called_once()

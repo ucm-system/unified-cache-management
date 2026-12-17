@@ -654,7 +654,9 @@ def test_http_workers_expose_one_registry_and_release_cancelled_requests(
                 proc.wait()
 
 
-def test_parallel_ucm_starts_both_and_gates_stream(monkeypatch):
+def test_parallel_ucm_starts_both_and_gates_stream(monkeypatch, caplog):
+    monkeypatch.setenv("UCM_PD_TRACE", "1")
+    caplog.set_level("INFO", logger="ucm_pd_disaggregation_example")
     bodies = {}
     d_ready = asyncio.Event()
     p_ready = asyncio.Event()
@@ -690,6 +692,11 @@ def test_parallel_ucm_starts_both_and_gates_stream(monkeypatch):
     )
     assert response.status_code == 200 and "hello" in response.text
     assert '"cached_tokens": 256' in response.text
+    line, = [r.getMessage() for r in caplog.records if "pd_request_timing " in r.getMessage()]
+    fields = dict(word.split("=", 1) for word in line.split()[1:])
+    assert fields["mode"] == "parallel" and fields["outcome"] == "success"
+    assert int(fields["d_first_in_ns"]) <= int(fields["p_reply_ns"]) <= int(fields["first_release_ns"])
+    assert int(fields["proxy_in_ns"]) <= int(fields["d_send_ns"]) < int(fields["d_first_in_ns"])
     for role, body in bodies.items():
         assert body["request_id"] == "ucm-test"
         params = body["kv_transfer_params"]
@@ -807,7 +814,8 @@ def test_parallel_overlap_counts_time_once_and_rejects_missing_workers(
 
     p, d = tmp_path / "p", tmp_path / "d"
     p.write_text(sample("producer", 0, 1, 6) + sample("producer", 1, 5, 10))
-    d.write_text(sample("prefix", 0, 2, 8) + sample("delta", 0, 11, 13))
+    d.write_text(sample("prefix", 0, 2, 8).replace(" end_ns=", " store_done_ns=3500000 end_ns=")
+                 + sample("delta", 0, 11, 13))
     args = [
         "--ucm-p",
         str(p),

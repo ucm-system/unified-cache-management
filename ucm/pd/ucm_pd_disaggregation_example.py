@@ -363,7 +363,7 @@ def parallel_overlap(argv: list[str]) -> None:
         parser.error("worker counts must be positive")
     pattern = re.compile(
         r"ucm_pd_load request_id=(\S+) stage=(producer|prefix|full) "
-        r"rank=(\d+) start_ns=(\d+) end_ns=(\d+)"
+        r"rank=(\d+) start_ns=(\d+)(?: store_done_ns=\d+)? end_ns=(\d+)"
     )
     loads = defaultdict(list)
     for paths, role in ((args.ucm_p, "p"), (args.ucm_d, "d")):
@@ -498,6 +498,8 @@ class RequestTiming:
         self.stream = bool(body.get("stream"))
         self.echo = bool(body.get("echo"))
         self.received = received_at
+        self.trace = os.environ.get("UCM_PD_TRACE") == "1"
+        self.p_send = self.d_first_in = self.first_release = None
         self.prefill_http = 0.0
         self.first_p = self.first_d_send = self.first_token = None
         self.recomputes = self.retries = self.recompute_signals = 0
@@ -522,10 +524,24 @@ class RequestTiming:
             and event.is_sse
             and has_generated_output(message, self.echo)
         ):
+            self.d_first_in = event.received_at
             # D can finish before P. TTFT measures output released to the client.
             self.first_token = (
                 time.perf_counter() if self.parallel else event.received_at
             )
+
+    def trace_fields(self, status):
+        if not self.trace or not self.single:
+            return None
+        fields = dict(trace_version=1, status=status, http_retries=self.retries,
+                      recomputes=self.recomputes, mode="parallel" if self.parallel else "serial")
+        # All six stamps come from the same HTTP worker's perf_counter.
+        for name, stamp in (("proxy_in", self.received), ("p_send", self.p_send),
+                            ("p_reply", self.first_p), ("d_send", self.first_d_send),
+                            ("d_first_in", self.d_first_in), ("first_release", self.first_release)):
+            if stamp is not None:
+                fields[name + "_ns"] = round(stamp * 1e9)
+        return fields
 
     def observation(self, status: str) -> tuple[str, dict[str, float]]:
         """Return a bounded outcome and the available successful stage durations in seconds."""
@@ -611,6 +627,7 @@ async def prefill_for_decode(
     received_at = time.perf_counter()
     timing.prefill_http += received_at - sent_at
     if timing.first_p is None:
+        timing.p_send = sent_at
         timing.first_p = received_at
     reply = response.json()
     if timing.parallel and reply.get("error"):
@@ -1152,6 +1169,7 @@ class SharedProxyScheduler:
         release_prefill_kv: bool,
         observation: tuple[str, dict[str, float]],
         request_id: str = "",
+        trace_fields: dict | None = None,
     ) -> None:
         with self._lock:
             if release_prefill_kv:
@@ -1167,8 +1185,11 @@ class SharedProxyScheduler:
         # Only stages this process actually measured are written, so a missing
         # key means "not observed", never zero.
         outcome, durations = observation
-        if request_id and durations:
-            fields = [f"request_id={request_id}", "kv_status=observed"]
+        if request_id and (durations or trace_fields):
+            fields = [f"request_id={request_id}", "kv_status=observed" if durations else "kv_status=unobserved"]
+            if trace_fields:
+                fields.extend((f"backend={self._metrics.backend}", f"outcome={outcome}"))
+                fields.extend(f"{key}={value}" for key, value in trace_fields.items())
             for stage in ("prefill_http", "p_response_to_d_send", "d_send_to_first_token", "p_response_to_first_token", "ttft"):
                 seconds = durations.get(stage)
                 if seconds is not None:
@@ -1677,7 +1698,7 @@ async def _abort_prefill_selection(
         status = "cancelled" if isinstance(error, asyncio.CancelledError) else "upstream_error"
         await runtime.schedule("finish_request", prefiller_key, prefiller_score, None, 0.0, release_prefill_kv=True,
                                observation=timing.observation(status),
-                               request_id=getattr(timing, "request_id", ""))
+                               request_id=getattr(timing, "request_id", ""), trace_fields=timing.trace_fields(status))
     else:
         await runtime.schedule("release_prefill_kv", prefiller_key, prefiller_score)
 
@@ -1691,6 +1712,7 @@ async def _finish_instance(runtime: WorkerRuntime, info: InstanceInfo, *, releas
         info.decoder_score,
         release_prefill_kv,
         observation=info.timing.observation(status),
+        trace_fields=info.timing.trace_fields(status),
         request_id=info.request_id,
     )
     info.decoder_released = True
@@ -1716,6 +1738,7 @@ async def assign_instances(
     prefiller_score = calculate_prefill_score(request_length)
     decoder_score = calculate_decode_score(request_length)
     request_id = req_data.get("request_id") or next_req_id()
+    timing.request_id = request_id
     pick_prefill = "begin_request" if is_initial_request else "reserve_prefill_kv"
     if args.enable_prefill_affinity:
         prefiller = await runtime.schedule(pick_prefill, prefiller_score, conversation_affinity_key(req_data))
@@ -1943,7 +1966,10 @@ async def handle_completions_impl(api: str, request: Request):
                                     else:
                                         choice["text"] = generated_token
                                     rewrite = True
-                            yield event.rewritten() if rewrite else event.raw
+                            body = event.rewritten() if rewrite else event.raw
+                            if timing.trace and timing.d_first_in is not None and timing.first_release is None:
+                                timing.first_release = time.perf_counter()
+                            yield body
                         else:
                             status = "ok"
                             return
