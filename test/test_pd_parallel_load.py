@@ -625,3 +625,64 @@ def test_pd_trace_ascend_hybrid_transfer_from_source(monkeypatch):
     assert patch.trace_context.pull["bytes"] == 512
     assert patch.trace_context.pull["segments"] == 1
     engine.batch_transfer_sync_read.assert_called_once()
+
+
+@pytest.mark.parametrize("rows,owner", [([1024, 6], 0), ([6, 1024], 1), ([1024, 1024], 0)])
+def test_pd_moe_counts_global_routes_once(monkeypatch, rows, owner):
+    import numpy as np
+    from ucm.integration.vllm.patch import scheduler_metrics_patch as patch
+
+    class AllGather:
+        prepare_finalize = NS(num_tokens=1024)
+
+    class Routed:
+        layer_name = "model.layers.20.mlp.experts"
+        expert_placement_strategy = "linear"
+        mix_placement = False
+        _use_v2_model_runner = True
+        _vllm_config = NS(
+            model_config=NS(enforce_eager=True, runner_type="generate"),
+            parallel_config=NS(enable_eplb=False),
+        )
+        moe_config = NS(dp_size=2, pcp_size=4, tp_size=1, ep_size=8,
+                        num_experts=384, num_local_experts=48, is_sequence_parallel=False)
+
+        def _select_experts(self, router_logits, enable_force_load_balance):
+            return result
+
+    # Each ordinary row sends one token to each of ranks 1..6. Padding sends
+    # all six to EP0. The peak must be recomputed after removing padding.
+    ids = np.tile(np.arange(1, 7) * 48, (8192, 1))
+    ids.reshape(4, 2, 1024, 6)[:, 1 - owner, rows[1 - owner]:] = np.arange(6)
+    tensor = Mock(shape=ids.shape)
+    tensor.detach.return_value.cpu.return_value.numpy.return_value = ids
+    result = (object(), tensor)
+    mod = NS(
+        AscendRoutedExperts=Routed, AllGatherCommImpl=AllGather,
+        _EXTRA_CTX=NS(in_profile_run=False, moe_comm_method=AllGather()),
+        get_forward_context=lambda: NS(dp_metadata=NS(num_tokens_across_dp_cpu=np.array(rows))),
+        get_ascend_config=lambda: NS(enable_force_eplb=False),
+    )
+    emit = Mock()
+    monkeypatch.setattr(patch, "pd_event", emit)
+    patch._moe_load(mod, 20)
+    patch._moe_load(mod, 20)
+    layer = Routed()
+    for rank in range(8):
+        layer.moe_config.dp_rank, layer.moe_config.pcp_rank = divmod(rank, 4)
+        assert layer._select_experts(router_logits=None, enable_force_load_balance=False) is result
+        assert emit.call_count == int(rank >= owner * 4)
+    tensor.detach.assert_called_once()
+    assert emit.call_args.args == ("moe_load",)
+    event = emit.call_args.kwargs
+    pad = 4072 if min(rows) == 6 else 0
+    assert event["pad_rows"] == pad and event["peak_pad"] == 6 * pad
+    assert event["peak_without_pad"] == 8192 - pad
+    assert sum(map(int, event["expert_counts"].split(","))) == 8192 * 6
+    assert sum(map(int, event["pad_counts"].split(","))) == pad * 6
+    assert event["peak_load"] == max(8192 - pad, 6 * pad)
+    assert event["peak_to_mean"] == event["peak_load"] / 6144
+    layer.moe_config.dp_rank, layer.moe_config.pcp_rank = owner, 0
+    mod._EXTRA_CTX.moe_comm_method = object()
+    assert layer._select_experts(None, False) is result
+    emit.assert_called_once()

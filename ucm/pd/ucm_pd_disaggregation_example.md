@@ -35,6 +35,33 @@ pd_wait_timeout_s: 30
 
 单并发且只有一条正式请求时，已有 Cache、POSIX 和设备拷贝的 Prometheus 增量可用于估算该请求的累计工作量。此路径不需要开启详细计时或重编 UCM。分片并发及多 Rank 工作均可能重叠，不能将各层增量相加当作 TTFT。
 
+### A2 上的 MoE 路由采样
+
+仅在 P 启动时设置 `UCM_PD_TRACE=1 UCM_PD_MOE_LAYER=20`，并保留 `ENABLE_UCM_PATCH=1`。层号从 0 起算，未指定层号时不采样。适用于 DeepSeek V4.1 Flash、vllm-ascend 0.32.0（含 rc1）、V2 eager、DP2 × PCP4 × TP1、AllGather、EP8 连续分配、关闭 EPLB。仅采集较长副本每卡 1024 行的步。每步在该副本的 PCP Rank 0 读回一次全局 Top-K，同长时选 DP0。读回会同步设备，性能对照需另跑关闭采样的基线。
+
+在 ucm-profiler 仓库根目录运行下面的对照实验。以 `examples/deploy/a2/ucm/start_prefill.sh` 启动 P，D 和 proxy 保持原配置。采集端沿用原部署 YAML，临时负载移除共享前缀，每档 10 个请求。Mooncake 对应 `a2/mooncake/start_prefill.sh` 和 `dsv41-1p1d-multi.yaml`。
+
+```bash
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+tmp=$(mktemp -d)
+seed=$(date +%s)
+for c in 1 2; do
+  sed -E "/--prefix-prompt-/d
+    s/--num-dataset-entries 1/--num-dataset-entries 10 --dataset-sampling-strategy sequential/
+    s/--synthetic-input-tokens-mean 32768/--synthetic-input-tokens-mean 131072/
+    s/--request-count 1/--request-count 10/
+    s/--concurrency 1/--concurrency $c/
+    s/--random-seed [0-9]+/--random-seed $((seed + c))/" \
+    examples/workloads/hit-sweep/hit-000.yaml > "$tmp/c$c.yaml"
+done
+ucm-profiler run examples/configs/dsv41-1p1d-ucm.yaml --id "moe-$seed" \
+  --aiperf-file "$tmp/c1.yaml" --aiperf-file "$tmp/c2.yaml"
+```
+
+确认两轮 FAWA 记录的 HBM 和外部命中均为 0。按 P 日志中 `ucm_pd_trace` 的 `moe_load` 事件统计，或在 ucm-profiler 的 `_data/tables/pd-stage-events.csv` 按 `source,line` 去重后统计。按 `dp0_rows,dp1_rows` 区分实际步形态。每条的 `expert_counts` 和 `pad_counts` 是按专家 ID 排列的 384 个逗号分隔计数，总和分别应为 49152 和 `pad_rows × 6`。后者只含 DP 对齐新增行，占位批次原有的行保留在其余负载中。
+
+`peak_pad` 是峰值卡上的补齐分派数，`peak_without_pad` 是八卡分别扣除补齐后重新计算的峰值。若补齐集中，且两副本满步时 `peak_to_mean` 与 `peak_load` 均下降，则支持补齐加重卡间偏斜的解释。路由计数不能直接换算成 GMM 时延。缺少事件时检查采样层、启动日志、`observer_error` 与 `dropped`，缺测不能记作零。
+
 ### 验证是否发生重叠
 
 先用并发 1 对比串行和并行。用独立请求预先写入约 90% 的共享前缀，确认已对 D 可见，排除两端本地 HBM 命中。检查 `ucm_pd_reserve` 的 local、hit、target 和 `ucm_pd_load` 记录中的 rank、阶段、起止时间与字节数。P 为 producer，D 部分命中依次为 prefix、delta，单次加载为 full。每个阶段的字节数按 worker 实际完成的 Store 记录大小计，包含副本和对齐填充。
