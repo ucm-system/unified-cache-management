@@ -5,7 +5,6 @@ import json
 import math
 from pathlib import Path
 
-
 # AIPerf 0.13 exports these as per-request scalar display values in milliseconds.
 METRICS = {
     "e2e": "request_latency",

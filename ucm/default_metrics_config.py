@@ -1593,6 +1593,7 @@ _EC_ITEM_CHUNKS_BUCKETS = [1, 2, 4, 8, 16, 32, 64, 128, 256]
 
 _PD_REQUEST_BUCKETS = [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 480, 600]
 _WORKER_DURATION_BUCKETS = [0.000001, 0.000005, 0.00001, 0.00005, 0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10, 30, 120, 480, 600]
+_DEFER_STEP_BUCKETS = [1, 2, 3, 5, 8, 13, 20, 50, 100, 200, 500, 1000]
 _LOAD_SAVE_DURATION_BUCKETS_MS = [0.1, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000]
 _CONNECTOR_HISTOGRAM_METRICS = [
     ("pd_parallel_visibility_seconds", "Time from first incomplete D lookup until the full parallel KV target is visible (seconds)", _PD_REQUEST_BUCKETS),
@@ -1617,6 +1618,9 @@ _CONNECTOR_HISTOGRAM_METRICS = [
     ("pd_visibility_deferred_no_external_load_seconds", "Time from the first scheduling deferral until D can proceed without external KV (seconds)", _PD_REQUEST_BUCKETS),
     ("pd_visibility_deferred_other_seconds", "Time from the first scheduling deferral until another exit such as failure or preemption while waiting for visible KV (seconds)", _PD_REQUEST_BUCKETS),
     ("pd_worker_ready_spread_seconds", "Latest minus earliest worker KV-ready time for an observed handoff with at least two loading ranks (seconds)", _WORKER_DURATION_BUCKETS),
+    ("pd_lookup_total_seconds", "Per-request cumulative wall time spent in UCMConnector.get_num_new_matched_tokens across deferred lookups (seconds)", _WORKER_DURATION_BUCKETS),
+    ("pd_visibility_defer_steps", "Number of scheduler deferrals per remote-prefill request, counted when a lookup returns no schedulable match yet", _DEFER_STEP_BUCKETS),
+    ("pd_store_wait_block_seconds", "Blocking wait in connector load completion (Store wait_load) when a load was not yet complete or during drain; one sample per blocking wait (seconds)", _WORKER_DURATION_BUCKETS),
     ("store_dump_task_seconds", "Store dump submission to observed successful completion per task (seconds)", _WORKER_DURATION_BUCKETS),
     ("store_load_task_seconds", "Store load submission to observed successful completion per task (seconds)", _WORKER_DURATION_BUCKETS),
     (

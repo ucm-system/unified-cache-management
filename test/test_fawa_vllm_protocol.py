@@ -153,7 +153,9 @@ def test_pd_timing_preserves_immediate_and_deferred_finalize(monkeypatch):
 
     engine = _engine_protocol()
     events = []
-    monkeypatch.setattr(patch, "pd_event", lambda name, rid=None, **kw: events.append((name, rid)))
+    monkeypatch.setattr(
+        patch, "pd_event", lambda name, rid=None, **kw: events.append((name, rid))
+    )
     patch._runner(engine)
     adapter = object.__new__(engine.ActiveKVConnector)
     adapter._disabled = False

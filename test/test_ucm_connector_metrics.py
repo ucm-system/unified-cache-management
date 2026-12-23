@@ -370,6 +370,7 @@ def _install_stubs():
         create_device=lambda *args, **kwargs: None,
         get_current_device_id=lambda: 0,
         get_ucm_worker_torch_device=lambda local_rank: f"cuda:{local_rank}",
+        get_cache_device_family=lambda: "CUDA",
     )
     _install_module("ucm.logger", init_logger=lambda name: _Logger())
     _install_module(
@@ -3251,6 +3252,7 @@ def test_hla_scheduler_reads_worker_group_geometry(
     tmp_path, monkeypatch, is_mla, attention_shards
 ):
     import numpy as np
+
     from ucm.integration.vllm.hla_connector import (
         HLARequestDispatchMeta,
         UCMHybridLinearAttentionConnector,
@@ -4097,7 +4099,18 @@ def test_fawa_records_only_successful_load_task_bytes():
 
     connector._wait_all_load_task(tasks)
 
-    assert fake_ucmmetrics.updated == [{"load_bytes_total": 240}]
+    block_waits = [
+        item["pd_store_wait_block_seconds"]
+        for item in fake_ucmmetrics.updated
+        if "pd_store_wait_block_seconds" in item
+    ]
+    assert len(block_waits) == 3
+    assert all(value >= 0.0 for value in block_waits)
+    assert [
+        item
+        for item in fake_ucmmetrics.updated
+        if "pd_store_wait_block_seconds" not in item
+    ] == [{"load_bytes_total": 240}]
     assert failed_requests == ["req-2"]
 
 

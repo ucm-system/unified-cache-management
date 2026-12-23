@@ -533,12 +533,22 @@ class RequestTiming:
     def trace_fields(self, status):
         if not self.trace or not self.single:
             return None
-        fields = dict(trace_version=1, status=status, http_retries=self.retries,
-                      recomputes=self.recomputes, mode="parallel" if self.parallel else "serial")
+        fields = dict(
+            trace_version=1,
+            status=status,
+            http_retries=self.retries,
+            recomputes=self.recomputes,
+            mode="parallel" if self.parallel else "serial",
+        )
         # All six stamps come from the same HTTP worker's perf_counter.
-        for name, stamp in (("proxy_in", self.received), ("p_send", self.p_send),
-                            ("p_reply", self.first_p), ("d_send", self.first_d_send),
-                            ("d_first_in", self.d_first_in), ("first_release", self.first_release)):
+        for name, stamp in (
+            ("proxy_in", self.received),
+            ("p_send", self.p_send),
+            ("p_reply", self.first_p),
+            ("d_send", self.first_d_send),
+            ("d_first_in", self.d_first_in),
+            ("first_release", self.first_release),
+        ):
             if stamp is not None:
                 fields[name + "_ns"] = round(stamp * 1e9)
         return fields
@@ -786,7 +796,13 @@ def proxy_log_handlers(path: str | None):
 import httpx  # noqa: E402
 from fastapi import FastAPI, Request  # noqa: E402
 from fastapi.responses import JSONResponse, Response, StreamingResponse  # noqa: E402
-from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Counter, Histogram, generate_latest  # noqa: E402
+from prometheus_client import (  # noqa: E402
+    CONTENT_TYPE_LATEST,
+    CollectorRegistry,
+    Counter,
+    Histogram,
+    generate_latest,
+)
 
 logger = logging.getLogger(__name__)
 

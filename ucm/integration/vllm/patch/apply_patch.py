@@ -457,7 +457,9 @@ def apply_all_patches() -> None:
 
         if pd_trace_supported(version) and os.getenv("UCM_PD_TRACE") == "1":
             # Also runs in a Mooncake-only Decode worker, without a UCMConnector.
-            from ucm.integration.vllm.patch.scheduler_metrics_patch import install_pd_observers
+            from ucm.integration.vllm.patch.scheduler_metrics_patch import (
+                install_pd_observers,
+            )
 
             install_pd_observers()
 

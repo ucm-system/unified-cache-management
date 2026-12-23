@@ -729,6 +729,15 @@ histogram:
   - name: "pd_worker_ready_spread_seconds"
     documentation: "Latest minus earliest worker KV-ready time for an observed handoff with at least two loading ranks (seconds)"
     buckets: [0.000001, 0.000005, 0.00001, 0.00005, 0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10, 30, 120, 480, 600]
+  - name: "pd_lookup_total_seconds"
+    documentation: "Per-request cumulative wall time spent in UCMConnector.get_num_new_matched_tokens across deferred lookups (seconds)"
+    buckets: [0.000001, 0.000005, 0.00001, 0.00005, 0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10, 30, 120, 480, 600]
+  - name: "pd_visibility_defer_steps"
+    documentation: "Number of scheduler deferrals per remote-prefill request, counted when a lookup returns no schedulable match yet"
+    buckets: [1, 2, 3, 5, 8, 13, 20, 50, 100, 200, 500, 1000]
+  - name: "pd_store_wait_block_seconds"
+    documentation: "Blocking wait in connector load completion (Store wait_load) when a load was not yet complete or during drain; one sample per blocking wait (seconds)"
+    buckets: [0.000001, 0.000005, 0.00001, 0.00005, 0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10, 30, 120, 480, 600]
   - name: "store_dump_task_seconds"
     documentation: "Store dump submission to observed successful completion per task (seconds)"
     buckets: [0.000001, 0.000005, 0.00001, 0.00005, 0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10, 30, 120, 480, 600]
