@@ -6,11 +6,10 @@ import os
 import queue
 import threading
 import time
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from dataclasses import dataclass, field
 from typing import Any, Callable
-
 
 # Keep diagnostics independent of the Prometheus registry and request state.
 PD_TRACE = os.getenv("UCM_PD_TRACE") == "1" and os.getenv(

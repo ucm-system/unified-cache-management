@@ -64,7 +64,7 @@ from ucm.integration.vllm.metrics import (
     UCMPromMetrics,
 )
 from ucm.integration.vllm.partial_tail import PartialTailBuffer
-from ucm.integration.vllm.pd_handoff_metrics import PDHandoffMetrics
+from ucm.integration.vllm.pd_handoff_metrics import PD_TRACE, PDHandoffMetrics, pd_event
 from ucm.integration.vllm.pd_parallel_load import ParallelLoads
 from ucm.integration.vllm.rank_consistency import RankConsistencyManager
 from ucm.integration.vllm.request_hasher import RequestHasher
@@ -3519,7 +3519,10 @@ class UCMDirectConnector(KVConnectorBase_V1):
         wait_all: bool = False,
     ) -> bool:
         """Reap completed loads and let the Store drain overdue loads."""
-        if not wait_all and not self._rank_consistency.check_load(task):
+        if not wait_all:
+            if self._rank_consistency.check_load(task):
+                self._rank_consistency.wait_load(task)
+                return True
             timeout = self._async_load_timeout_s
             if timeout <= 0 or time.monotonic() - submitted_at < timeout:
                 return False
@@ -3529,7 +3532,24 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 request_id,
                 timeout,
             )
-        self._rank_consistency.wait_load(task)
+            reason = "timeout"
+        else:
+            reason = "wait_all"
+        wait_start_ns = time.monotonic_ns() if PD_TRACE else 0
+        wait_start = time.perf_counter()
+        try:
+            self._rank_consistency.wait_load(task)
+        finally:
+            wait_elapsed = max(0.0, time.perf_counter() - wait_start)
+            if PD_TRACE:
+                pd_event(
+                    "store_wait_block",
+                    request_id,
+                    mono_ns=wait_start_ns,
+                    end_ns=time.monotonic_ns(),
+                    reason=reason,
+                )
+            ucmmetrics.update_stats({"pd_store_wait_block_seconds": wait_elapsed})
         return True
 
     def _poll_pending_load_tasks(self, *, wait_all: bool = False) -> set[str]:
@@ -4501,6 +4521,8 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         # PD-decode 等待兜底：记录每个请求首次进入等待的时间，超时后放弃等待、
         # 回退到 decode 本地 prefill，避免对端始终不写 KV 时请求无限 defer。
         self._pd_wait_since: dict[str, float] = {}
+        # Per-request FAWA lookup accounting: [total seconds, calls, deferrals].
+        self._pd_lookup_stats: dict[str, list[float]] = {}
         vllm_cpu_affinity = os.getenv("VLLM_CPU_AFFINITY")
         if enable_ucm_patch is None or vllm_cpu_affinity is None:
             logger.warning(
@@ -4815,19 +4837,32 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         request: "Request",
         num_computed_tokens: int,
     ) -> tuple[int, bool]:
-        """
-        Get number of new tokens that can be loaded from the
-        external KV cache beyond the num_computed_tokens.
+        """Return external hit tokens and whether to load them asynchronously.
 
-        Args:
-            request (Request): the request object.
-            num_computed_tokens (int): the number of locally
-                computed tokens for this request
-
-        Returns:
-            the number of tokens that can be loaded from the
-            external KV cache beyond what is already computed.
+        Remote-prefill requests also accumulate their lookup wall time and
+        scheduling deferrals here.  The totals are reported once at request
+        completion instead of adding per-step labels or metric updates.
         """
+        params = getattr(request, "kv_transfer_params", None) or {}
+        tracked = params.get("do_remote_prefill") is True
+        started = time.perf_counter() if tracked else 0.0
+        result = None
+        try:
+            result = self._get_num_new_matched_tokens(request, num_computed_tokens)
+        finally:
+            if tracked:
+                self._note_pd_lookup_attempt(
+                    request.request_id,
+                    time.perf_counter() - started,
+                    result is not None and result[0] is None,
+                )
+        return result
+
+    def _get_num_new_matched_tokens(
+        self,
+        request: "Request",
+        num_computed_tokens: int,
+    ) -> tuple[int, bool]:
         params = getattr(request, "kv_transfer_params", None) or {}
         handoff = self._pd_handoff
         if params.get("ucm_pd_parallel_load") is True:
@@ -4915,6 +4950,45 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             external_hit_tokens,
         )
         return external_hit_tokens, need_load
+
+    def _note_pd_lookup_attempt(
+        self, request_id: str, elapsed_s: float, deferred: bool
+    ) -> None:
+        stats = getattr(self, "_pd_lookup_stats", None)
+        if stats is None:
+            stats = self._pd_lookup_stats = {}
+        elapsed_s = max(0.0, elapsed_s)
+        entry = stats.get(request_id)
+        if entry is None:
+            stats[request_id] = [elapsed_s, 1, 1 if deferred else 0]
+        else:
+            entry[0] += elapsed_s
+            entry[1] += 1
+            if deferred:
+                entry[2] += 1
+
+    def _record_pd_lookup_summary(
+        self, request_id: str, params: dict[str, object]
+    ) -> None:
+        """Publish one per-request lookup summary and release accumulator state."""
+        stats = getattr(self, "_pd_lookup_stats", None)
+        entry = stats.pop(request_id, None) if stats is not None else None
+        if entry is None:
+            return
+        total_s, calls, defers = entry
+        updates: dict[str, float] = {"pd_lookup_total_seconds": max(0.0, total_s)}
+        if defers:
+            updates["pd_visibility_defer_steps"] = float(defers)
+        ucmmetrics.update_stats(updates)
+        if PD_TRACE:
+            pd_event(
+                "d_request_summary",
+                request_id,
+                lookup_calls=int(calls),
+                lookup_total_ns=int(round(max(0.0, total_s) * 1e9)),
+                defer_steps=int(defers),
+                parallel=params.get("ucm_pd_parallel_load") is True,
+            )
 
     def _end_pd_visibility_wait(
         self, request_id: str, reason: str, now: float | None = None
@@ -5185,6 +5259,7 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> tuple[bool, dict[str, object] | None]:
         """Timestamp the P handoff before delegating block release to the connector."""
         params = getattr(request, "kv_transfer_params", None) or {}
+        self._record_pd_lookup_summary(request.request_id, params)
         prefill_done_ns = _record_pd_prefill_done(request, params)
         parallel = params.get("ucm_pd_parallel_load") is True
         if parallel and self._pd_parallel is not None:
@@ -5254,6 +5329,9 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
     def shutdown(self) -> None:
         for request_id in tuple(getattr(self, "_pd_wait_since", ())):
             self._end_pd_visibility_wait(request_id, "other")
+        lookup_stats = getattr(self, "_pd_lookup_stats", None)
+        if lookup_stats is not None:
+            lookup_stats.clear()
         if self._pd_handoff is not None:
             self._pd_handoff.shutdown()
         self._classified_prefix_requests = None

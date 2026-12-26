@@ -5,7 +5,6 @@ from pathlib import Path
 
 import pytest
 
-
 SCRIPT = Path(__file__).resolve().parents[2] / "benchmarks/analyze_pd_aiperf.py"
 EPOCH_NS = 1_800_000_000_000_000_000
 

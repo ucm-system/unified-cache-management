@@ -33,6 +33,8 @@ pd_wait_timeout_s: 30
 
 `store_done_ns` 在后台等待线程返回时记录，零值表示缺测。阶段总长与 store、reap 两项直方图使用同一组单调时钟边界。Mooncake 原日志的 took 含地址构造，可在 `mc_pull` 的 `read_begin_ns` 和 `read_end_ns` 核对同步读调用区间。
 
+FAWA 的 lookup 在 `UCM_PD_TRACE=1` 时额外输出一条合并的 `lookup_parts` span，字段 `hash_ns`、`lookup_ns`、`fa_lookup_ns`、`wa_lookup_ns`、`prefetch_ns`、`fa_hit_blocks`、`wa_hit_blocks`、`external_keys`、`hbm_blocks`、`tokens` 与 `reason` 分别表示本步的哈希、查找、热度更新和命中块数。D 请求结束时输出一条 `d_request_summary`（`lookup_calls`、`lookup_total_ns`、`defer_steps`、`parallel`）；阻塞在 `wait_load` 的调用会输出 `store_wait_block`（`reason=timeout|wait_all|future|sync`）。对应的常驻直方图为 `pd_lookup_total_seconds`（每个 D 请求所有 lookup 尝试的累计秒数）、`pd_visibility_defer_steps`（每个请求的调度推迟次数，仅在被推迟时采样）和 `pd_store_wait_block_seconds`（每次真正阻塞等待的秒数）；它们不按请求或 rank 加标签，按请求明细见 `ucm_pd_trace` 与 `ucm-profiler` 的 `pd-stage-events.csv`。
+
 单并发且只有一条正式请求时，已有 Cache、POSIX 和设备拷贝的 Prometheus 增量可用于估算该请求的累计工作量。此路径不需要开启详细计时或重编 UCM。分片并发及多 Rank 工作均可能重叠，不能将各层增量相加当作 TTFT。
 
 ### A2 上的 MoE 路由采样

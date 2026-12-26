@@ -6,10 +6,15 @@ from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
 import pytest
-from test_ucm_connector_metrics import _async_fawa_worker
+from test_ucm_connector_metrics import (
+    _async_fawa_worker,
+    _reset_fakes,
+    fake_ucmmetrics,
+)
 
 from ucm.integration.vllm import hma_connector as hma
 from ucm.integration.vllm import pd_parallel_load
+from ucm.integration.vllm import ucm_connector as ucm_connector_module
 from ucm.integration.vllm.ucm_connector import UCMConnector, UCMWorkerMetadata
 
 
@@ -334,8 +339,11 @@ def test_actual_vllm_admission_and_resume(engine, monkeypatch):
     e = engine
     protocol = _engine_protocol()
     from ucm.integration.vllm.patch import scheduler_metrics_patch as patch
+
     events = []
-    monkeypatch.setattr(patch, "pd_event", lambda name, rid=None, **kw: events.append((name, rid, kw)))
+    monkeypatch.setattr(
+        patch, "pd_event", lambda name, rid=None, **kw: events.append((name, rid, kw))
+    )
     patch._observe(protocol.KVCacheManager, "allocate_slots", patch._allocate)
     patch._scheduler(protocol)
     manager = object.__new__(protocol.KVCacheManager)
@@ -406,8 +414,14 @@ def test_actual_vllm_admission_and_resume(engine, monkeypatch):
     manager.cache_blocks.assert_not_called()
     assert s.finished_recving_kv_req_ids == {"req"}
     s._update_waiting_for_remote_kv(e.req)
-    assert [kw["outcome"] for name, rid, kw in events if name == "allocation"] == ["retry", "ok"]
-    assert [name for name, rid, kw in events if name != "allocation"] == ["accepted", "resume"]
+    assert [kw["outcome"] for name, rid, kw in events if name == "allocation"] == [
+        "retry",
+        "ok",
+    ]
+    assert [name for name, rid, kw in events if name != "allocation"] == [
+        "accepted",
+        "resume",
+    ]
     manager.cache_blocks.assert_called_once_with(e.req, 512)
     assert e.req.num_tokens - e.req.num_computed_tokens == 1
 
@@ -534,6 +548,7 @@ def test_trace_observes_wait_without_extra_poll_or_store_call(engine, monkeypatc
 @pytest.mark.parametrize("rc", [0, -1])
 def test_pd_mooncake_observer_keeps_te_result_and_private_addresses(monkeypatch, rc):
     from queue import Queue
+
     from ucm.integration.vllm.patch import scheduler_metrics_patch as patch
 
     events = []
@@ -599,27 +614,60 @@ def test_pd_trace_ascend_hybrid_transfer_from_source(monkeypatch):
         pytest.skip("set VLLM_ASCEND_SOURCE_DIR for the Ascend connector protocol")
     path = "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_hybrid_connector.py"
     ref = os.getenv("VLLM_ASCEND_SOURCE_REF")
-    source = (subprocess.check_output(["git", "-C", root, "show", f"{ref}:{path}"], text=True)
-              if ref else (Path(root) / path).read_text())
-    cls = next(n for n in ast.parse(source).body if getattr(n, "name", None) == "KVCacheRecvingThread")
+    source = (
+        subprocess.check_output(["git", "-C", root, "show", f"{ref}:{path}"], text=True)
+        if ref
+        else (Path(root) / path).read_text()
+    )
+    cls = next(
+        n
+        for n in ast.parse(source).body
+        if getattr(n, "name", None) == "KVCacheRecvingThread"
+    )
     methods = {n.name: n for n in cls.body if isinstance(n, ast.FunctionDef)}
-    assert {"_submit_request", "_handle_request", "_transfer_kv_cache_all_groups",
-            "_mark_request_task_done", "_send_done_recv_signal"} <= methods.keys()
+    assert {
+        "_submit_request",
+        "_handle_request",
+        "_transfer_kv_cache_all_groups",
+        "_mark_request_task_done",
+        "_send_done_recv_signal",
+    } <= methods.keys()
     mod = ast.parse("from __future__ import annotations")
     mod.body.append(methods["_transfer_kv_cache_all_groups"])
-    namespace = dict(time=time, logger=Mock(), get_ip=lambda: "local", MambaSpec=type("MambaSpec", (), {}),
-                     group_concurrent_contiguous=lambda r, l: ([r], [l]))
+    namespace = dict(
+        time=time,
+        logger=Mock(),
+        get_ip=lambda: "local",
+        MambaSpec=type("MambaSpec", (), {}),
+        group_concurrent_contiguous=lambda r, l: ([r], [l]),
+    )
     exec(compile(mod, path, "exec"), namespace)
     engine = Mock()
     engine.batch_transfer_sync_read.return_value = 0
-    receiver = NS(engine=patch._ObservedReader(engine), tp_rank=0, _prefill_pp_size=1,
-                  remote_metadata_lock=threading.Lock(), local_engine_id="d", local_handshake_port=1,
-                  kv_caches_base_addr={"p": {2: [2048]}, "d": {1: [4096]}},
-                  remote_te_port={"p": {2: 123}}, block_len_per_addr=[256],
-                  block_stride_per_addr=[256], addr_group_idx=[], hma_group_size=1, kv_cache_specs=[None])
-    meta = dict(request_id="local", remote_request_id="remote", remote_engine_id="p",
-                remote_host="host", remote_handshake_port=2, remote_block_ids=[[0, 1]],
-                local_block_ids=[[1, 2]])
+    receiver = NS(
+        engine=patch._ObservedReader(engine),
+        tp_rank=0,
+        _prefill_pp_size=1,
+        remote_metadata_lock=threading.Lock(),
+        local_engine_id="d",
+        local_handshake_port=1,
+        kv_caches_base_addr={"p": {2: [2048]}, "d": {1: [4096]}},
+        remote_te_port={"p": {2: 123}},
+        block_len_per_addr=[256],
+        block_stride_per_addr=[256],
+        addr_group_idx=[],
+        hma_group_size=1,
+        kv_cache_specs=[None],
+    )
+    meta = dict(
+        request_id="local",
+        remote_request_id="remote",
+        remote_engine_id="p",
+        remote_host="host",
+        remote_handshake_port=2,
+        remote_block_ids=[[0, 1]],
+        local_block_ids=[[1, 2]],
+    )
     monkeypatch.setattr(patch.trace_context, "pull", {}, raising=False)
     namespace["_transfer_kv_cache_all_groups"](receiver, meta)
     assert patch.trace_context.pull["bytes"] == 512
@@ -627,9 +675,12 @@ def test_pd_trace_ascend_hybrid_transfer_from_source(monkeypatch):
     engine.batch_transfer_sync_read.assert_called_once()
 
 
-@pytest.mark.parametrize("rows,owner", [([1024, 6], 0), ([6, 1024], 1), ([1024, 1024], 0)])
+@pytest.mark.parametrize(
+    "rows,owner", [([1024, 6], 0), ([6, 1024], 1), ([1024, 1024], 0)]
+)
 def test_pd_moe_counts_global_routes_once(monkeypatch, rows, owner):
     import numpy as np
+
     from ucm.integration.vllm.patch import scheduler_metrics_patch as patch
 
     class AllGather:
@@ -644,8 +695,15 @@ def test_pd_moe_counts_global_routes_once(monkeypatch, rows, owner):
             model_config=NS(enforce_eager=True, runner_type="generate"),
             parallel_config=NS(enable_eplb=False),
         )
-        moe_config = NS(dp_size=2, pcp_size=4, tp_size=1, ep_size=8,
-                        num_experts=384, num_local_experts=48, is_sequence_parallel=False)
+        moe_config = NS(
+            dp_size=2,
+            pcp_size=4,
+            tp_size=1,
+            ep_size=8,
+            num_experts=384,
+            num_local_experts=48,
+            is_sequence_parallel=False,
+        )
 
         def _select_experts(self, router_logits, enable_force_load_balance):
             return result
@@ -653,14 +711,17 @@ def test_pd_moe_counts_global_routes_once(monkeypatch, rows, owner):
     # Each ordinary row sends one token to each of ranks 1..6. Padding sends
     # all six to EP0. The peak must be recomputed after removing padding.
     ids = np.tile(np.arange(1, 7) * 48, (8192, 1))
-    ids.reshape(4, 2, 1024, 6)[:, 1 - owner, rows[1 - owner]:] = np.arange(6)
+    ids.reshape(4, 2, 1024, 6)[:, 1 - owner, rows[1 - owner] :] = np.arange(6)
     tensor = Mock(shape=ids.shape)
     tensor.detach.return_value.cpu.return_value.numpy.return_value = ids
     result = (object(), tensor)
     mod = NS(
-        AscendRoutedExperts=Routed, AllGatherCommImpl=AllGather,
+        AscendRoutedExperts=Routed,
+        AllGatherCommImpl=AllGather,
         _EXTRA_CTX=NS(in_profile_run=False, moe_comm_method=AllGather()),
-        get_forward_context=lambda: NS(dp_metadata=NS(num_tokens_across_dp_cpu=np.array(rows))),
+        get_forward_context=lambda: NS(
+            dp_metadata=NS(num_tokens_across_dp_cpu=np.array(rows))
+        ),
         get_ascend_config=lambda: NS(enable_force_eplb=False),
     )
     emit = Mock()
@@ -670,7 +731,10 @@ def test_pd_moe_counts_global_routes_once(monkeypatch, rows, owner):
     layer = Routed()
     for rank in range(8):
         layer.moe_config.dp_rank, layer.moe_config.pcp_rank = divmod(rank, 4)
-        assert layer._select_experts(router_logits=None, enable_force_load_balance=False) is result
+        assert (
+            layer._select_experts(router_logits=None, enable_force_load_balance=False)
+            is result
+        )
         assert emit.call_count == int(rank >= owner * 4)
     tensor.detach.assert_called_once()
     assert emit.call_args.args == ("moe_load",)
@@ -686,3 +750,132 @@ def test_pd_moe_counts_global_routes_once(monkeypatch, rows, owner):
     mod._EXTRA_CTX.moe_comm_method = object()
     assert layer._select_experts(None, False) is result
     emit.assert_called_once()
+
+
+def test_fawa_lookup_parts_traces_inner_stages(engine, monkeypatch):
+    events = []
+    monkeypatch.setattr(hma, "PD_TRACE", True)
+    monkeypatch.setattr(
+        hma, "pd_event", lambda name, rid=None, **kw: events.append((name, rid, kw))
+    )
+
+    tokens, async_load = engine.kv.get_num_new_matched_tokens(engine.req, 0)
+    assert tokens > 0 and async_load is True
+
+    parts = [kw for name, _, kw in events if name == "lookup_parts"]
+    assert len(parts) == 1
+    parts = parts[0]
+    assert parts["reason"] == "done"
+    assert parts["tokens"] == tokens
+    assert parts["fa_hit_blocks"] == 2
+    assert parts["wa_hit_blocks"] == 2
+    assert parts["external_keys"] == 4
+    assert parts["hbm_blocks"] == 0
+    assert 0 <= parts["fa_lookup_ns"] <= parts["lookup_ns"]
+    assert 0 <= parts["wa_lookup_ns"] <= parts["lookup_ns"]
+    assert parts["hash_ns"] >= 0
+    assert parts["prefetch_ns"] >= 0
+    assert parts["mono_ns"] <= parts["end_ns"]
+
+
+def test_fawa_lookup_parts_is_absent_without_trace(engine, monkeypatch):
+    events = []
+    monkeypatch.setattr(hma, "PD_TRACE", False)
+    monkeypatch.setattr(
+        hma, "pd_event", lambda name, rid=None, **kw: events.append((name, rid, kw))
+    )
+
+    assert engine.kv.get_num_new_matched_tokens(engine.req, 0)[0] > 0
+    assert events == []
+
+
+def test_parallel_lookup_summary_reports_deferrals(engine, monkeypatch):
+    _reset_fakes()
+    events = []
+    monkeypatch.setattr(ucm_connector_module, "PD_TRACE", True)
+    monkeypatch.setattr(
+        ucm_connector_module,
+        "pd_event",
+        lambda name, rid=None, **kw: events.append((name, rid, kw)),
+    )
+    e = engine
+    e.visible.fa = e.visible.wa = 0
+    assert e.outer.get_num_new_matched_tokens(e.req, 0) == (None, False)
+
+    e.visible.fa = e.visible.wa = 4
+    external, async_load = e.outer.get_num_new_matched_tokens(e.req, 0)
+    assert external == 512 and async_load is True
+
+    e.outer.request_finished_all_groups(e.req, ())
+
+    totals = [
+        item for item in fake_ucmmetrics.updated if "pd_lookup_total_seconds" in item
+    ]
+    assert len(totals) == 1
+    assert totals[0]["pd_lookup_total_seconds"] >= 0.0
+    assert totals[0]["pd_visibility_defer_steps"] == 1
+    assert e.outer._pd_lookup_stats == {}
+
+    summaries = [kw for name, _, kw in events if name == "d_request_summary"]
+    assert len(summaries) == 1
+    assert summaries[0]["lookup_calls"] == 2
+    assert summaries[0]["defer_steps"] == 1
+    assert summaries[0]["lookup_total_ns"] >= 0
+    assert summaries[0]["parallel"] is True
+
+
+def test_store_wait_block_is_recorded_only_on_blocking_wait(monkeypatch):
+    _reset_fakes()
+    events = []
+    monkeypatch.setattr(ucm_connector_module, "PD_TRACE", True)
+    monkeypatch.setattr(
+        ucm_connector_module,
+        "pd_event",
+        lambda name, rid=None, **kw: events.append((name, rid, kw)),
+    )
+    worker = object.__new__(ucm_connector_module.UCMDirectConnector)
+    worker._rank_consistency = NS(check_load=Mock(return_value=True), wait_load=Mock())
+    worker._async_load_timeout_s = 1.0
+
+    assert worker._poll_load_task(object(), 0.0, "req") is True
+    assert not [e for e in events if e[0] == "store_wait_block"]
+    assert not any(
+        "pd_store_wait_block_seconds" in item for item in fake_ucmmetrics.updated
+    )
+
+    worker._rank_consistency.check_load.return_value = False
+    assert worker._poll_load_task(object(), 0.0, "req") is True
+    blocks = [kw for name, rid, kw in events if name == "store_wait_block"]
+    assert len(blocks) == 1
+    assert blocks[0]["reason"] == "timeout"
+    assert blocks[0]["mono_ns"] <= blocks[0]["end_ns"]
+    assert any(
+        "pd_store_wait_block_seconds" in item for item in fake_ucmmetrics.updated
+    )
+
+
+def test_parallel_future_wait_block_traces_completion_join(engine, monkeypatch):
+    _reset_fakes()
+    events = []
+    monkeypatch.setattr(hma, "PD_TRACE", True)
+    monkeypatch.setattr(
+        hma, "pd_event", lambda name, rid=None, **kw: events.append((name, rid, kw))
+    )
+    e = engine
+    e.visible.fa = e.visible.wa = 4
+    _start(e)
+    for task in e.worker._pending_fawa_loads["req"].tasks:
+        task.wait_future.set_result(None)
+
+    result = e.worker.get_transfer_results(set())
+
+    assert result.finished_recving == {"req"}
+    blocks = [kw for name, _, kw in events if name == "store_wait_block"]
+    assert len(blocks) == 2
+    assert {b["reason"] for b in blocks} == {"future"}
+    assert {b["group"] for b in blocks} == {"FA", "WA"}
+    assert all(b["mono_ns"] <= b["end_ns"] for b in blocks)
+    assert (
+        sum("pd_store_wait_block_seconds" in item for item in fake_ucmmetrics.updated)
+        == 2
+    )

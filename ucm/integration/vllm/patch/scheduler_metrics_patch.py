@@ -60,7 +60,10 @@ def _scheduler_kv_connector_stats(scheduler: Any) -> Any:
 def patch_recompute_scheduler(mod: Any) -> None:
     # The older release lines need this stats backport. Importing this file
     # for PD observation must not change how make_stats is called.
-    from ucm.integration.vllm.patch.apply_patch import get_vllm_version, pd_trace_supported
+    from ucm.integration.vllm.patch.apply_patch import (
+        get_vllm_version,
+        pd_trace_supported,
+    )
 
     if pd_trace_supported(get_vllm_version() or ""):
         return
@@ -205,8 +208,12 @@ def _worker_start(self, args, kwargs, result, start, end):
 def _report(self, args, kwargs, result, start, end):
     if result is None:
         return
-    pd_event("post_forward", mono_ns=start, end_ns=end,
-             deferred=kwargs.get("defer_finalize", args[1] if len(args) > 1 else False))
+    pd_event(
+        "post_forward",
+        mono_ns=start,
+        end_ns=end,
+        deferred=kwargs.get("defer_finalize", args[1] if len(args) > 1 else False),
+    )
     meta = getattr(result, "kv_connector_worker_meta", None)
     for rid in getattr(meta, "pd_prefix_done", {}):
         pd_event("worker_report", rid, mono_ns=end, stage="prefix")
@@ -529,10 +536,14 @@ def _moe_load(mod, layer):
         if (
             (cfg.dp_size, cfg.pcp_size, cfg.tp_size, cfg.ep_size) != (2, 4, 1, 8)
             or (cfg.num_experts, cfg.num_local_experts) != (384, 48)
-            or not self._use_v2_model_runner or not config.model_config.enforce_eager
-            or config.model_config.runner_type == "draft" or ctx.in_profile_run
-            or cfg.is_sequence_parallel or config.parallel_config.enable_eplb
-            or self.expert_placement_strategy != "linear" or self.mix_placement
+            or not self._use_v2_model_runner
+            or not config.model_config.enforce_eager
+            or config.model_config.runner_type == "draft"
+            or ctx.in_profile_run
+            or cfg.is_sequence_parallel
+            or config.parallel_config.enable_eplb
+            or self.expert_placement_strategy != "linear"
+            or self.mix_placement
             or mod.get_ascend_config().enable_force_eplb
             or not isinstance(ctx.moe_comm_method, mod.AllGatherCommImpl)
             or tuple(ids.shape) != (8192, 6)
@@ -541,7 +552,9 @@ def _moe_load(mod, layer):
         rows = mod.get_forward_context().dp_metadata.num_tokens_across_dp_cpu.tolist()
         # The longest replica owns the observation, including when DP0 is idle.
         if (
-            len(rows) != 2 or min(rows) < 0 or max(rows) != 1024
+            len(rows) != 2
+            or min(rows) < 0
+            or max(rows) != 1024
             or cfg.dp_rank != rows.index(1024)
             or ctx.moe_comm_method.prepare_finalize.num_tokens != 1024
         ):
@@ -552,16 +565,23 @@ def _moe_load(mod, layer):
         if routes.min() < 0 or routes.max() >= 384:
             raise ValueError("invalid MoE expert id")
         short = 1 - cfg.dp_rank
-        extra = routes[:, short, rows[short]:]
+        extra = routes[:, short, rows[short] :]
         counts = np.bincount(routes.ravel(), minlength=384)
         pad = np.bincount(extra.ravel(), minlength=384)
         loads = counts.reshape(8, 48).sum(axis=1)
         pad_loads = pad.reshape(8, 48).sum(axis=1)
         peak = loads.argmax()
         pd_event(
-            "moe_load", mono_ns=end, layer=layer, dp0_rows=rows[0], dp1_rows=rows[1],
-            pad_rows=extra.size // 6, peak_ep=int(peak), peak_load=int(loads[peak]),
-            peak_pad=int(pad_loads[peak]), peak_to_mean=float(loads[peak] / loads.mean()),
+            "moe_load",
+            mono_ns=end,
+            layer=layer,
+            dp0_rows=rows[0],
+            dp1_rows=rows[1],
+            pad_rows=extra.size // 6,
+            peak_ep=int(peak),
+            peak_load=int(loads[peak]),
+            peak_pad=int(pad_loads[peak]),
+            peak_to_mean=float(loads[peak] / loads.mean()),
             peak_without_pad=int((loads - pad_loads).max()),
             # PD trace fields are scalar. Index within each string is expert ID.
             expert_counts=",".join(map(str, counts.tolist())),
@@ -569,7 +589,9 @@ def _moe_load(mod, layer):
         )
 
     _observe(
-        mod.AscendRoutedExperts, "_select_experts", record,
+        mod.AscendRoutedExperts,
+        "_select_experts",
+        record,
         requires=("router_logits", "enable_force_load_balance"),
     )
 
@@ -615,9 +637,14 @@ def install_pd_observers():
         from ucm.integration.vllm.patch.apply_patch import get_vllm_ascend_version
 
         if get_vllm_ascend_version() == "0.32.0" and layer in map(str, range(40)):
-            hooks["vllm_ascend.ops.fused_moe.routed_experts"] = lambda m: _moe_load(m, int(layer))
+            hooks["vllm_ascend.ops.fused_moe.routed_experts"] = lambda m: _moe_load(
+                m, int(layer)
+            )
         else:
-            logger.warning("Skipping UCM_PD_MOE_LAYER=%r: expected Ascend 0.32.0 and layer 0-39", layer)
+            logger.warning(
+                "Skipping UCM_PD_MOE_LAYER=%r: expected Ascend 0.32.0 and layer 0-39",
+                layer,
+            )
     for module, hook in hooks.items():
 
         def install(mod, callback=hook):

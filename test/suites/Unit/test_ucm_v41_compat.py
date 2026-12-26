@@ -8,6 +8,7 @@ import ctypes
 import hashlib
 import math
 import pickle
+import time
 import types
 import unittest
 from collections import namedtuple
@@ -103,6 +104,9 @@ def _load_hma_methods(names):
         "Optional": Optional,
         "UcmKVStoreBaseV1": object,
         "round_up": lambda n, a: (n + a - 1) // a * a,
+        "time": time,
+        "PD_TRACE": False,
+        "pd_event": lambda *_args, **_kwargs: None,
         "export_kv_cache_metadata": lambda *_: None,
         "KVCacheGroupMeta": GroupMeta,
         "BlockGeometry": namedtuple("BlockGeometry", "logical physical"),
