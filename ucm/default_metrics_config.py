@@ -1619,6 +1619,8 @@ _CONNECTOR_HISTOGRAM_METRICS = [
     ("pd_visibility_deferred_other_seconds", "Time from the first scheduling deferral until another exit such as failure or preemption while waiting for visible KV (seconds)", _PD_REQUEST_BUCKETS),
     ("pd_worker_ready_spread_seconds", "Latest minus earliest worker KV-ready time for an observed handoff with at least two loading ranks (seconds)", _WORKER_DURATION_BUCKETS),
     ("pd_lookup_total_seconds", "Per-request cumulative wall time spent in UCMConnector.get_num_new_matched_tokens across deferred lookups (seconds)", _WORKER_DURATION_BUCKETS),
+    ("pd_lookup_hash_seconds", "Per-request cumulative canonical hash wall time spent inside FAWA get_num_new_matched_tokens across deferred lookups (seconds)", _WORKER_DURATION_BUCKETS),
+    ("pd_lookup_store_seconds", "Per-request cumulative external store lookup wall time spent inside FAWA get_num_new_matched_tokens across deferred lookups (seconds)", _WORKER_DURATION_BUCKETS),
     ("pd_visibility_defer_steps", "Number of scheduler deferrals per remote-prefill request, counted when a lookup returns no schedulable match yet", _DEFER_STEP_BUCKETS),
     ("pd_store_wait_block_seconds", "Blocking wait in connector load completion (Store wait_load) when a load was not yet complete or during drain; one sample per blocking wait (seconds)", _WORKER_DURATION_BUCKETS),
     ("store_dump_task_seconds", "Store dump submission to observed successful completion per task (seconds)", _WORKER_DURATION_BUCKETS),

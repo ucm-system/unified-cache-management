@@ -228,6 +228,24 @@ def _report(self, args, kwargs, result, start, end):
         )
 
 
+def _visible_before(self, args, kwargs):
+    if not args:
+        return
+    for rid in getattr(args[0], "finished_recving", None) or ():
+        pd_event("d_visible", rid)
+
+
+def _local_apc(self, args, kwargs, result, start, end):
+    req = args[0] if args else kwargs.get("request")
+    rid = getattr(req, "request_id", None)
+    tokens = None
+    if isinstance(result, tuple) and len(result) > 1 and isinstance(result[1], int):
+        tokens = result[1]
+    elif isinstance(result, int):
+        tokens = result
+    pd_event("d_local_apc", rid, mono_ns=start, end_ns=end, tokens=tokens)
+
+
 def _accepted(self, args, kwargs, result, start, end):
     for rid in args[0].finished_recving or ():
         if rid in self.finished_recving_kv_req_ids:
@@ -467,6 +485,34 @@ def _poll_finished(self, args, kwargs, result, start, end):
         pd_event("mc_polled", rid, mono_ns=end)
 
 
+def _req_span(name):
+    def record(self, args, kwargs, result, start, end):
+        req = args[0] if args else kwargs.get("request")
+        rid = req if isinstance(req, str) else getattr(req, "request_id", None)
+        pd_event(name, rid, mono_ns=start, end_ns=end)
+
+    return record
+
+
+def _p_request_finished(self, args, kwargs, result, start, end):
+    req = args[0] if args else kwargs.get("request")
+    rid = getattr(req, "request_id", None)
+    delay_free = (
+        bool(result[0]) if isinstance(result, tuple) and len(result) > 0 else None
+    )
+    has_params = (
+        bool(result[1]) if isinstance(result, tuple) and len(result) > 1 else None
+    )
+    pd_event(
+        "p_request_finished",
+        rid,
+        mono_ns=start,
+        end_ns=end,
+        delay_free=delay_free,
+        has_params=has_params,
+    )
+
+
 def _mooncake(mod):
     recv = mod.KVCacheRecvingThread
     _observe(recv, "__init__", _receiver, requires=("engine",))
@@ -485,13 +531,152 @@ def _mooncake(mod):
         requires=("req_meta",),
     )
     for method in ("_transfer_kv_cache_all_groups", "_transfer_kv_cache"):
-        _observe(recv, method, _pull_span("prepare"))
+        if hasattr(recv, method):
+            _observe(recv, method, _pull_span("prepare"))
     _observe(recv, "_get_remote_metadata", _pull_span("metadata"))
     _observe(recv, "_mark_request_task_done", _task_done)
     _observe(recv, "_send_done_recv_signal", _pull_span("notify"))
+    for method in (
+        "reformat_kv_cache",
+        "reformat_kv_cache_with_fused_op",
+        "_reformat_pending_kv_caches",
+    ):
+        if hasattr(recv, method):
+            _observe(recv, method, _span("mc_reformat"))
     _observe(mod.KVCacheTaskTracker, "update_done_task_count", _marked)
     _observe(mod.MooncakeConnectorWorker, "get_finished", _poll_finished)
-    _connector(mod.MooncakeConnector)
+    if hasattr(mod.MooncakeConnectorWorker, "start_load_kv"):
+        _observe(
+            mod.MooncakeConnectorWorker,
+            "start_load_kv",
+            _span("mc_worker_enqueue"),
+        )
+    connector_cls = mod.MooncakeConnector
+    _connector(connector_cls)
+    if hasattr(connector_cls, "update_state_after_alloc"):
+        _observe(
+            connector_cls,
+            "update_state_after_alloc",
+            _req_span("mc_update_state"),
+        )
+    if hasattr(connector_cls, "get_finished"):
+        _observe(connector_cls, "get_finished", _span("mc_get_finished"))
+    for method in ("request_finished_all_groups", "request_finished"):
+        if hasattr(connector_cls, method):
+            _observe(connector_cls, method, _p_request_finished)
+
+
+class _ObservedV2Reader:
+    """Wrap V2 MooncakePullRecvingThread's TE sync read without touching global_te."""
+
+    def __init__(self, engine):
+        self._engine = engine
+
+    def __getattr__(self, name):
+        return getattr(self._engine, name)
+
+    def batch_transfer_sync_read(self, *args, **kwargs):
+        start = time.monotonic_ns()
+        rc = None
+        try:
+            rc = self._engine.batch_transfer_sync_read(*args, **kwargs)
+            return rc
+        finally:
+            end = time.monotonic_ns()
+            fields = {"rc": rc}
+            try:
+                lengths = args[3] if len(args) > 3 else kwargs.get("length_list")
+                if lengths is not None:
+                    submitted = sum(lengths)
+                    fields.update(
+                        segments=len(lengths),
+                        submitted_bytes=submitted,
+                        bytes=submitted if rc is not None and rc >= 0 else 0,
+                    )
+                fields["outcome"] = "ok" if rc is not None and rc >= 0 else "error"
+            except Exception:
+                fields["outcome"] = "unknown"
+            pd_event("v2_te_read", mono_ns=start, end_ns=end, **fields)
+
+
+def _v2_receiver_init(self, args, kwargs, result, start, end):
+    engine = getattr(self, "engine", None)
+    if engine is not None and callable(
+        getattr(engine, "batch_transfer_sync_read", None)
+    ):
+        if not isinstance(engine, _ObservedV2Reader):
+            self.engine = _ObservedV2Reader(engine)
+
+
+def _v2_publish(self, args, kwargs, result, start, end):
+    rid = args[0] if args else kwargs.get("request_id")
+    failed = args[2] if len(args) > 2 else kwargs.get("failed")
+    pd_event(
+        "v2_publish",
+        rid,
+        mono_ns=end,
+        outcome="error" if failed else "ok",
+    )
+
+
+def _v2_drain(self, args, kwargs, result, start, end):
+    pd_event("v2_drain", mono_ns=start, end_ns=end)
+    if isinstance(result, tuple) and len(result) > 1:
+        for rid in result[1] or ():
+            pd_event("v2_drained", rid, mono_ns=end)
+
+
+def _mooncake_v2_connector(mod):
+    cls = getattr(mod, "MooncakeBaseConnector", None)
+    if cls is None:
+        return
+    _connector(cls)
+    if hasattr(cls, "update_state_after_alloc"):
+        _observe(cls, "update_state_after_alloc", _req_span("v2_update_state"))
+    for method in ("request_finished_all_groups", "request_finished"):
+        if hasattr(cls, method):
+            _observe(cls, method, _p_request_finished)
+
+
+def _mooncake_v2_scheduler(mod):
+    cls = getattr(mod, "MooncakePullConnectorScheduler", None)
+    if cls is None:
+        return
+    if hasattr(cls, "on_new_request"):
+        _observe(cls, "on_new_request", _req_span("v2_on_new_request"))
+    if hasattr(cls, "update_state_after_alloc"):
+        _observe(cls, "update_state_after_alloc", _req_span("v2_update_state"))
+    if hasattr(cls, "build_connector_meta"):
+        _observe(cls, "build_connector_meta", _span("v2_build_meta"))
+    if hasattr(cls, "request_finished"):
+        _observe(cls, "request_finished", _p_request_finished)
+    if hasattr(cls, "update_connector_output"):
+        _observe(cls, "update_connector_output", _span("v2_update_output"))
+
+
+def _mooncake_v2_worker(mod):
+    recv = getattr(mod, "MooncakePullRecvingThread", None)
+    if recv is not None:
+        _observe(recv, "__init__", _v2_receiver_init)
+        for method in ("_process_next_request", "_process_next_batch"):
+            if hasattr(recv, method):
+                _observe(recv, method, _span("v2_task"))
+        if hasattr(recv, "_get_remote_metadata"):
+            _observe(recv, "_get_remote_metadata", _span("v2_meta"))
+        if hasattr(recv, "_build_transfer_block_buckets"):
+            _observe(recv, "_build_transfer_block_buckets", _span("v2_buckets"))
+        if hasattr(recv, "_submit_transfer_group"):
+            _observe(recv, "_submit_transfer_group", _span("v2_submit_group"))
+        if hasattr(recv, "_execute_tp_transfer_bucket"):
+            _observe(recv, "_execute_tp_transfer_bucket", _span("v2_te_bucket"))
+        if hasattr(recv, "_finish_request"):
+            _observe(recv, "_finish_request", _v2_publish)
+    worker = getattr(mod, "MooncakePullConnectorWorker", None)
+    if worker is not None:
+        if hasattr(worker, "start_load_kv"):
+            _observe(worker, "start_load_kv", _span("v2_worker_start"))
+        if hasattr(worker, "get_transfer_results"):
+            _observe(worker, "get_transfer_results", _v2_drain)
 
 
 def _connector(cls):
@@ -504,7 +689,9 @@ def _connector(cls):
 def _scheduler(mod):
     cls = mod.Scheduler
     _observe(cls, "schedule", _schedule)
-    _observe(cls, "_update_from_kv_xfer_finished", _accepted)
+    if hasattr(cls, "_get_local_prefix_cache_hit"):
+        _observe(cls, "_get_local_prefix_cache_hit", _local_apc)
+    _observe(cls, "_update_from_kv_xfer_finished", _accepted, before=_visible_before)
     _observe(cls, "_update_waiting_for_remote_kv", _resume)
     _observe(cls, "update_from_output", _update)
 
@@ -596,13 +783,46 @@ def _moe_load(mod, layer):
     )
 
 
+def _pre_forward(self, args, kwargs, result, start, end):
+    pd_event("pre_forward", mono_ns=start, end_ns=end)
+    trace_context.model_fwd_start = end
+
+
+def _finish_forward(self, args, kwargs, result, start, end):
+    fwd_start = getattr(trace_context, "model_fwd_start", None)
+    trace_context.model_fwd_start = None
+    if fwd_start is not None:
+        pd_event("model_forward", mono_ns=fwd_start, end_ns=start)
+    pd_event("finish_forward", mono_ns=start, end_ns=end)
+
+
+def _no_forward(self, args, kwargs, result, start, end):
+    trace_context.model_fwd_start = None
+    pd_event("no_forward", mono_ns=start, end_ns=end)
+
+
 def _runner(mod):
     cls = mod.ActiveKVConnector
-    _observe(cls, "pre_forward", _span("pre_forward"))
+    _observe(cls, "pre_forward", _pre_forward)
+    if hasattr(cls, "finish_forward"):
+        _observe(cls, "finish_forward", _finish_forward)
     _observe(cls, "post_forward", _report)
-    _observe(cls, "no_forward", _span("no_forward"))
+    _observe(cls, "no_forward", _no_forward)
     if hasattr(cls, "finalize_step"):
         _observe(cls, "finalize_step", _span("finalize_step"))
+
+
+def _model_runner(cls):
+    if hasattr(cls, "_prepare_inputs_impl"):
+        _observe(cls, "_prepare_inputs_impl", _span("prepare_inputs"))
+    elif hasattr(cls, "prepare_inputs"):
+        _observe(cls, "prepare_inputs", _span("prepare_inputs"))
+    if hasattr(cls, "sample"):
+        _observe(cls, "sample", _span("d_sample"))
+    if hasattr(cls, "sample_tokens"):
+        _observe(cls, "sample_tokens", _span("sample_tokens"))
+    if hasattr(cls, "postprocess_sampled"):
+        _observe(cls, "postprocess_sampled", _span("postprocess_sampled"))
 
 
 def install_pd_observers():
@@ -622,6 +842,8 @@ def install_pd_observers():
         "vllm.v1.core.sched.scheduler": _scheduler,
         "vllm.v1.engine.core": _core,
         "vllm.v1.worker.gpu.kv_connector": _runner,
+        "vllm.v1.worker.gpu.model_runner": lambda m: _model_runner(m.GPUModelRunner),
+        "vllm_ascend.worker.v2.model_runner": lambda m: _model_runner(m.NPUModelRunner),
         "vllm_ascend.worker.worker": _worker,
         "vllm_ascend.core.recompute_scheduler": lambda m: _observe(
             m.RecomputeScheduler, "schedule", _schedule
@@ -630,6 +852,16 @@ def install_pd_observers():
             m.BalanceScheduler, "schedule", _schedule
         ),
         "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector": _mooncake,
+        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector": _mooncake,
+        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector": (
+            _mooncake_v2_connector
+        ),
+        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler": (
+            _mooncake_v2_scheduler
+        ),
+        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker": (
+            _mooncake_v2_worker
+        ),
         "ucm.integration.vllm.ucm_connector": lambda m: _connector(m.UCMConnector),
     }
     layer = os.getenv("UCM_PD_MOE_LAYER")

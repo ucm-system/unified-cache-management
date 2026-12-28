@@ -879,3 +879,261 @@ def test_parallel_future_wait_block_traces_completion_join(engine, monkeypatch):
         sum("pd_store_wait_block_seconds" in item for item in fake_ucmmetrics.updated)
         == 2
     )
+
+
+def test_parallel_method_spans_and_fawa_hash_store_metrics(engine, monkeypatch):
+    _reset_fakes()
+    events = []
+    for mod in (pd_parallel_load, ucm_connector_module, hma):
+        monkeypatch.setattr(mod, "PD_TRACE", True)
+        monkeypatch.setattr(
+            mod,
+            "pd_event",
+            lambda name, rid=None, **kw: events.append((name, rid, kw)),
+        )
+    e = engine
+    e.visible.fa = e.visible.wa = 2  # partial prefix hit -> prefix + delta
+    _start(e)
+    for task in e.worker._pending_fawa_loads["req"].tasks:
+        task.wait_future.set_result(None)
+    e.worker.get_transfer_results(set())
+    out_prefix = NS(
+        finished_recving=set(),
+        failed_recving=set(),
+        kv_connector_worker_meta=e.worker.build_connector_worker_meta(),
+    )
+    e.outer.update_connector_output(out_prefix)
+
+    e.visible.fa = e.visible.wa = 4
+    meta = e.outer.build_connector_meta(_step())
+    e.worker.bind_connector_metadata(meta)
+    e.worker.start_load_kv(None)
+    for task in e.worker._pending_fawa_loads["req"].tasks:
+        task.wait_future.set_result(None)
+    res = e.worker.get_transfer_results(set())
+    assert res.finished_recving == {"req"}
+    e.outer.update_connector_output(
+        NS(
+            finished_recving={"req"},
+            failed_recving=set(),
+            kv_connector_worker_meta=e.worker.build_connector_worker_meta(),
+        )
+    )
+    e.outer.request_finished_all_groups(e.req, ())
+
+    names = {name for name, _, _ in events}
+    for expected in (
+        "pd_match",
+        "pd_allocate",
+        "pd_fawa_update_state",
+        "pd_update_state",
+        "pd_build_meta_total",
+        "pd_dispatch",
+        "pd_delta_plan",
+        "pd_report",
+        "pd_update_output_total",
+        "pd_poll_tick",
+        "d_request_summary",
+    ):
+        assert expected in names, f"missing trace event {expected}"
+
+    summary_stats = [
+        item for item in fake_ucmmetrics.updated if "pd_lookup_hash_seconds" in item
+    ]
+    assert len(summary_stats) == 1
+    assert summary_stats[0]["pd_lookup_hash_seconds"] >= 0.0
+    assert summary_stats[0]["pd_lookup_store_seconds"] >= 0.0
+    summary_ev = [kw for name, _, kw in events if name == "d_request_summary"][0]
+    assert summary_ev["hash_total_ns"] >= 0
+    assert summary_ev["store_lookup_total_ns"] >= 0
+
+
+def test_scheduler_runner_and_mooncake_v2_observers(monkeypatch):
+    from ucm.integration.vllm.patch import scheduler_metrics_patch as smp
+
+    events = []
+    monkeypatch.setattr(
+        smp, "pd_event", lambda name, rid=None, **kw: events.append((name, rid, kw))
+    )
+
+    # 1. Scheduler: d_local_apc + d_visible + accepted
+    class FakeScheduler:
+        def __init__(self):
+            self.finished_recving_kv_req_ids = {"r1"}
+
+        def schedule(self):
+            return NS(total_num_scheduled_tokens=1, num_scheduled_tokens={"r1": 1})
+
+        def _get_local_prefix_cache_hit(self, request, max_cache_hit_length):
+            return ([1, 2], 256)
+
+        def _update_from_kv_xfer_finished(self, kv_connector_output):
+            return None
+
+        def _update_waiting_for_remote_kv(self, req):
+            return None
+
+        def update_from_output(self, *args):
+            return {}
+
+    smp._scheduler(NS(Scheduler=FakeScheduler))
+    sched = FakeScheduler()
+    sched._get_local_prefix_cache_hit(NS(request_id="r1"), 512)
+    sched._update_from_kv_xfer_finished(
+        NS(finished_recving={"r1"}, failed_recving=set())
+    )
+
+    # 2. ActiveKVConnector: pre_forward -> finish_forward emits model_forward
+    class FakeActiveConnector:
+        def pre_forward(self, *args):
+            return None
+
+        def finish_forward(self):
+            return None
+
+        def post_forward(self, *args, **kwargs):
+            return None
+
+        def no_forward(self):
+            return None
+
+    smp._runner(NS(ActiveKVConnector=FakeActiveConnector))
+    ac = FakeActiveConnector()
+    ac.pre_forward()
+    ac.finish_forward()
+
+    # 3. ModelRunner: prepare_inputs, d_sample, sample_tokens, postprocess_sampled
+    class FakeRunner:
+        def _prepare_inputs_impl(self):
+            return None
+
+        def sample(self, hidden_states, input_batch, grammar_output):
+            return None
+
+        def sample_tokens(self, grammar_output):
+            return None
+
+        def postprocess_sampled(self):
+            return None
+
+    smp._model_runner(FakeRunner)
+    runner = FakeRunner()
+    runner._prepare_inputs_impl()
+    runner.sample(None, None, None)
+    runner.sample_tokens(None)
+    runner.postprocess_sampled()
+
+    # 4. Mooncake V2 Pull hooks
+    class FakeEngine:
+        def batch_transfer_sync_read(self, h, r, l, length_list):
+            return 0
+
+    class FakeV2Recv:
+        def __init__(self):
+            self.engine = FakeEngine()
+
+        def _process_next_request(self):
+            return self.engine.batch_transfer_sync_read("h", [0], [0], [1024, 2048])
+
+        def _get_remote_metadata(self):
+            return {}
+
+        def _build_transfer_block_buckets(self):
+            return []
+
+        def _submit_transfer_group(self):
+            return None
+
+        def _execute_tp_transfer_bucket(self):
+            return None
+
+        def _finish_request(self, request_id, request, failed):
+            return None
+
+    class FakeV2Worker:
+        def start_load_kv(self, metadata):
+            return None
+
+        def get_transfer_results(self):
+            return (set(), {"r1"})
+
+    class FakeV2Sched:
+        def on_new_request(self, request):
+            return None
+
+        def update_state_after_alloc(self, request, blocks, n):
+            return None
+
+        def build_connector_meta(self, out):
+            return None
+
+        def request_finished(self, request, block_ids):
+            return (True, {"remote": 1})
+
+        def update_connector_output(self, out):
+            return None
+
+    smp._mooncake_v2_worker(
+        NS(
+            MooncakePullRecvingThread=FakeV2Recv,
+            MooncakePullConnectorWorker=FakeV2Worker,
+        )
+    )
+    smp._mooncake_v2_scheduler(NS(MooncakePullConnectorScheduler=FakeV2Sched))
+
+    v2r = FakeV2Recv()
+    assert v2r._process_next_request() == 0
+    v2r._get_remote_metadata()
+    v2r._build_transfer_block_buckets()
+    v2r._submit_transfer_group()
+    v2r._execute_tp_transfer_bucket()
+    v2r._finish_request("r1", None, False)
+    v2w = FakeV2Worker()
+    v2w.start_load_kv(None)
+    v2w.get_transfer_results()
+    v2s = FakeV2Sched()
+    v2s.on_new_request(NS(request_id="r1"))
+    v2s.update_state_after_alloc(NS(request_id="r1"), [], 128)
+    v2s.build_connector_meta(None)
+    v2s.request_finished(NS(request_id="r1"), [])
+    v2s.update_connector_output(None)
+
+    ev_names = {name for name, _, _ in events}
+    for expected in (
+        "d_local_apc",
+        "d_visible",
+        "accepted",
+        "pre_forward",
+        "model_forward",
+        "finish_forward",
+        "prepare_inputs",
+        "d_sample",
+        "sample_tokens",
+        "postprocess_sampled",
+        "v2_task",
+        "v2_te_read",
+        "v2_meta",
+        "v2_buckets",
+        "v2_submit_group",
+        "v2_te_bucket",
+        "v2_publish",
+        "v2_worker_start",
+        "v2_drain",
+        "v2_drained",
+        "v2_on_new_request",
+        "v2_update_state",
+        "v2_build_meta",
+        "p_request_finished",
+        "v2_update_output",
+    ):
+        assert expected in ev_names, f"missing observer event {expected}"
+
+    apc = [kw for n, r, kw in events if n == "d_local_apc"][0]
+    assert apc["tokens"] == 256
+    te = [kw for n, _, kw in events if n == "v2_te_read"][0]
+    assert (
+        te["rc"] == 0
+        and te["segments"] == 2
+        and te["bytes"] == 3072
+        and te["outcome"] == "ok"
+    )

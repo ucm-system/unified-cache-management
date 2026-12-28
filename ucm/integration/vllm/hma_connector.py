@@ -2161,7 +2161,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             return 0, False
 
         assert self.request_block_hasher is not None
-        hash_start_ns = time.monotonic_ns() if parts is not None else 0
+        hash_start_ns = (
+            time.monotonic_ns() if (parts is not None or is_pd_decode) else 0
+        )
         try:
             canonical_hashes = self.request_block_hasher(request)
         except Exception as e:
@@ -2173,8 +2175,22 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     request.request_id, lookup_start_ns, parts, "hash_error"
                 )
             return 0, False
+        hash_elapsed_ns = (
+            time.monotonic_ns() - hash_start_ns
+            if (parts is not None or is_pd_decode)
+            else 0
+        )
         if parts is not None:
-            parts["hash_ns"] = time.monotonic_ns() - hash_start_ns
+            parts["hash_ns"] = hash_elapsed_ns
+        if is_pd_decode:
+            totals = getattr(self, "_pd_fawa_lookup_totals", None)
+            if totals is None:
+                totals = self._pd_fawa_lookup_totals = {}
+            entry = totals.get(request.request_id)
+            if entry is None:
+                totals[request.request_id] = [hash_elapsed_ns, 0]
+            else:
+                entry[0] += hash_elapsed_ns
         fa_hbm_hit_keys = canonical_hashes[:wa_hbm_hit_block_num]
 
         # Even when no external load is worthwhile, the local-HBM prefix is a
@@ -2214,7 +2230,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         external_hit_blocks = 0
         lookup_error = False
         if external_keys:
-            lookup_start = time.monotonic_ns() if parts is not None else 0
+            lookup_start = (
+                time.monotonic_ns() if (parts is not None or is_pd_decode) else 0
+            )
             try:
                 external_hit_blocks = self._lookup_external_hit_blocks(
                     external_keys, parts=parts
@@ -2226,9 +2244,18 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 )
                 self._record_counter("connector_lookup_errors_total")
                 lookup_error = True
+            lookup_elapsed_ns = (
+                time.monotonic_ns() - lookup_start
+                if (parts is not None or is_pd_decode)
+                else 0
+            )
             if parts is not None:
-                parts["lookup_ns"] = time.monotonic_ns() - lookup_start
+                parts["lookup_ns"] = lookup_elapsed_ns
                 parts["external_keys"] = len(external_keys)
+            if is_pd_decode:
+                totals = getattr(self, "_pd_fawa_lookup_totals", None)
+                if totals is not None and request.request_id in totals:
+                    totals[request.request_id][1] += lookup_elapsed_ns
 
         total_hit_block_num = wa_hbm_hit_block_num + external_hit_blocks
         if (
@@ -3102,6 +3129,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             ucmmetrics.update_stats(stats)
 
     def _poll_pending_fawa_loads(self, *, wait_all: bool = False) -> set[str]:
+        poll_pending_count = len(self._pending_fawa_loads)
+        poll_start_ns = time.monotonic_ns() if (PD_TRACE and poll_pending_count) else 0
         finished = set(self._finished_async_load_req_ids)
         self._finished_async_load_req_ids.clear()
         for request_id, pending in list(self._pending_fawa_loads.items()):
@@ -3233,6 +3262,16 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     ucmmetrics.update_stats(
                         {"load_bytes_total": pending.successful_bytes}
                     )
+        if poll_start_ns:
+            pd_event(
+                "pd_poll_tick",
+                None,
+                mono_ns=poll_start_ns,
+                end_ns=time.monotonic_ns(),
+                n_pending=poll_pending_count,
+                n_done=len(finished),
+                wait_all=wait_all,
+            )
         return finished
 
     def _wait_all_load_task(self, tasks: list[FAWALoadTask]) -> bool:
@@ -3264,6 +3303,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             for request_id, request in metadata.request_meta.items()
             if request.dump_keys
         }
+        save_start_ns = time.monotonic_ns() if (PD_TRACE and dump_plans) else 0
         # Completion is aggregated across workers, including ranks that own
         # no keys for a given request.
         self._async_dump_req_ids.update(dump_plans)
@@ -3426,6 +3466,16 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 self._record_counter("connector_dump_submit_errors_total")
         if fa_dump_keys or wa_dump_keys:
             ucmmetrics.update_stats({"save_bytes_total": save_bytes})
+        if save_start_ns:
+            pd_event(
+                "p_wait_for_save",
+                None,
+                mono_ns=save_start_ns,
+                end_ns=time.monotonic_ns(),
+                requests=len(dump_plans),
+                fa_blocks=len(fa_dump_keys),
+                wa_blocks=len(wa_dump_keys),
+            )
 
     def _wait_dump(self, dump_task):
         if not PD_TRACE or not dump_task.trace:
