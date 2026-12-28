@@ -502,6 +502,19 @@ class RequestTiming:
         self.p_send = self.d_first_in = self.first_release = None
         self.prefill_http = 0.0
         self.first_p = self.first_d_send = self.first_token = None
+        # Fine-grained per-stage proxy timestamps (P1-P12, same HTTP worker clock).
+        self.prx_parsed = None
+        self.prx_pick_p_begin = self.prx_pick_p_done = None
+        self.prx_reply_parsed = None
+        self.prx_build_d_begin = self.prx_build_d_done = None
+        self.prx_pick_d_begin = self.prx_pick_d_done = None
+        self.prx_clients_done = None
+        self.prx_d_headers = self.prx_d_first_raw = None
+        self.prx_d_task_started = self.prx_d_first_valid_arrival = None
+        self.prx_parallel_joined = None
+        self.prx_open_decode_done = self.prx_stream_begin = None
+        self.prx_release_begin = self.prx_release_done = None
+        self.prx_first_observe = None
         self.recomputes = self.retries = self.recompute_signals = 0
         self.interrupted = self.terminal = False
 
@@ -540,12 +553,31 @@ class RequestTiming:
             recomputes=self.recomputes,
             mode="parallel" if self.parallel else "serial",
         )
-        # All six stamps come from the same HTTP worker's perf_counter.
+        # All stamps come from the same HTTP worker's perf_counter.
         for name, stamp in (
             ("proxy_in", self.received),
+            ("prx_parsed", self.prx_parsed),
+            ("prx_pick_p_begin", self.prx_pick_p_begin),
+            ("prx_pick_p_done", self.prx_pick_p_done),
             ("p_send", self.p_send),
             ("p_reply", self.first_p),
+            ("prx_reply_parsed", self.prx_reply_parsed),
+            ("prx_build_d_begin", self.prx_build_d_begin),
+            ("prx_build_d_done", self.prx_build_d_done),
+            ("prx_pick_d_begin", self.prx_pick_d_begin),
+            ("prx_pick_d_done", self.prx_pick_d_done),
+            ("prx_clients_done", self.prx_clients_done),
+            ("prx_d_task_started", self.prx_d_task_started),
             ("d_send", self.first_d_send),
+            ("prx_d_headers", self.prx_d_headers),
+            ("prx_d_first_raw", self.prx_d_first_raw),
+            ("prx_d_first_valid_arrival", self.prx_d_first_valid_arrival),
+            ("prx_parallel_joined", self.prx_parallel_joined),
+            ("prx_open_decode_done", self.prx_open_decode_done),
+            ("prx_stream_begin", self.prx_stream_begin),
+            ("prx_release_begin", self.prx_release_begin),
+            ("prx_release_done", self.prx_release_done),
+            ("prx_first_observe", self.prx_first_observe),
             ("d_first_in", self.d_first_in),
             ("first_release", self.first_release),
         ):
@@ -579,6 +611,13 @@ class RequestTiming:
             durations["ttft"] = self.first_token - self.received
             if self.parallel:
                 durations["p_response_to_first_token"] = self.first_token - self.first_p
+                if (
+                    self.prx_parallel_joined is not None
+                    and self.prx_d_first_valid_arrival is not None
+                ):
+                    durations["parallel_hold"] = max(
+                        0.0, self.prx_parallel_joined - self.prx_d_first_valid_arrival
+                    )
             else:
                 durations["d_send_to_first_token"] = (
                     self.first_token - self.first_d_send
@@ -640,6 +679,8 @@ async def prefill_for_decode(
         timing.p_send = sent_at
         timing.first_p = received_at
     reply = response.json()
+    if timing.prx_reply_parsed is None:
+        timing.prx_reply_parsed = time.perf_counter()
     if timing.parallel and reply.get("error"):
         raise httpx.RemoteProtocolError(f"Prefill failed: {reply['error']}")
     return reply
@@ -846,6 +887,7 @@ class ProxyMetrics:
             "prefill_http": "Time spent in P HTTP calls for the logical request.",
             "p_response_to_d_send": "First P response to first D HTTP send.",
             "p_response_to_first_token": "Parallel P response to first generated output released by the proxy.",
+            "parallel_hold": "Parallel mode hold waiting for P HTTP response after D produced its first generated output.",
             "d_send_to_first_token": "First D HTTP send to first generated streaming output.",
         }
         self.durations = {
@@ -1206,7 +1248,14 @@ class SharedProxyScheduler:
             if trace_fields:
                 fields.extend((f"backend={self._metrics.backend}", f"outcome={outcome}"))
                 fields.extend(f"{key}={value}" for key, value in trace_fields.items())
-            for stage in ("prefill_http", "p_response_to_d_send", "d_send_to_first_token", "p_response_to_first_token", "ttft"):
+            for stage in (
+                "prefill_http",
+                "p_response_to_d_send",
+                "d_send_to_first_token",
+                "p_response_to_first_token",
+                "parallel_hold",
+                "ttft",
+            ):
                 seconds = durations.get(stage)
                 if seconds is not None:
                     fields.append(f"{stage}_ms={seconds * 1000.0:.3f}")
@@ -1672,11 +1721,16 @@ async def stream_service_response(
                     # streaming context exits, so read it before raising.
                     await response.aread()
                     response.raise_for_status()
+                if timing.prx_d_headers is None:
+                    timing.prx_d_headers = time.perf_counter()
                 media_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
                 is_sse = media_type == "text/event-stream" if media_type else bool(req_data.get("stream"))
                 async for chunk in response.aiter_bytes():
                     received_bytes = True
-                    yield chunk, time.perf_counter(), is_sse
+                    now = time.perf_counter()
+                    if timing.prx_d_first_raw is None:
+                        timing.prx_d_first_raw = now
+                    yield chunk, now, is_sse
                 return
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == 400 or attempt == max_attempts:
@@ -1756,10 +1810,14 @@ async def assign_instances(
     request_id = req_data.get("request_id") or next_req_id()
     timing.request_id = request_id
     pick_prefill = "begin_request" if is_initial_request else "reserve_prefill_kv"
+    if timing.prx_pick_p_begin is None:
+        timing.prx_pick_p_begin = time.perf_counter()
     if args.enable_prefill_affinity:
         prefiller = await runtime.schedule(pick_prefill, prefiller_score, conversation_affinity_key(req_data))
     else:
         prefiller = await runtime.schedule(pick_prefill, prefiller_score)
+    if timing.prx_pick_p_done is None:
+        timing.prx_pick_p_done = time.perf_counter()
     prefiller_key = prefiller["key"]
 
     try:
@@ -1771,21 +1829,31 @@ async def assign_instances(
                 await runtime.get_client(ServerRole.PREFILL, prefiller_key),
                 api, req_data, request_id, args, timing,
             )
+        if timing.prx_build_d_begin is None:
+            timing.prx_build_d_begin = time.perf_counter()
         decode_request = build_decode_request(
             req_data, reply, ucm_pd=args.ucm_pd, relay_timestamp=args.ucm_pd and timing.single,
         )
         if timing.parallel:
             decode_request["kv_transfer_params"].update(ucm_pd_parallel_load=True, do_remote_decode=False)
+        if timing.prx_build_d_done is None:
+            timing.prx_build_d_done = time.perf_counter()
     except (Exception, asyncio.CancelledError) as exc:
         await _abort_prefill_selection(runtime, prefiller_key, prefiller_score, is_initial_request=is_initial_request, timing=timing, error=exc)
         raise
 
     decoder_key = None
     try:
+        if timing.prx_pick_d_begin is None:
+            timing.prx_pick_d_begin = time.perf_counter()
         decoder = await runtime.schedule("pick_decoder", decoder_score)
+        if timing.prx_pick_d_done is None:
+            timing.prx_pick_d_done = time.perf_counter()
         decoder_key = decoder["key"]
         prefiller_client = await runtime.get_client(ServerRole.PREFILL, prefiller_key)
         decoder_client = await runtime.get_client(ServerRole.DECODE, decoder_key)
+        if timing.prx_clients_done is None:
+            timing.prx_clients_done = time.perf_counter()
     except (Exception, asyncio.CancelledError) as exc:
         await _abort_prefill_selection(runtime, prefiller_key, prefiller_score, is_initial_request=is_initial_request, timing=timing, error=exc)
         if decoder_key is not None:
@@ -1855,8 +1923,14 @@ async def _open_parallel(runtime, api, req_data, info, args, chunks):
     client = await runtime.get_client(ServerRole.PREFILL, info.prefiller_key)
     p = asyncio.create_task(prefill_for_decode(client, api, req_data, info.request_id, args, info.timing))
     d = asyncio.create_task(_parallel_first_response(chunks))
+    if info.timing.prx_d_task_started is None:
+        info.timing.prx_d_task_started = time.perf_counter()
     try:
         reply, first = await asyncio.gather(p, d)
+        if info.timing.prx_parallel_joined is None:
+            info.timing.prx_parallel_joined = time.perf_counter()
+        if info.timing.prx_d_first_valid_arrival is None and first is not None:
+            info.timing.prx_d_first_valid_arrival = first[1]
         info.prefiller_cached_tokens = extract_cached_tokens(reply)
         return chunks, first
     except BaseException:
@@ -1881,6 +1955,7 @@ async def handle_completions_impl(api: str, request: Request):
         req_body = await request.body()
         request_length = len(req_body)
         timing = RequestTiming(api, req_data, received_at)
+        timing.prx_parsed = time.perf_counter()
         timing.parallel = args.ucm_pd_parallel_load and timing.single
         instance_info = await assign_instances(api, req_data, request_length, is_initial_request=True, timing=timing)
         stream_flag = bool(req_data.get("stream", False))
@@ -1909,6 +1984,8 @@ async def handle_completions_impl(api: str, request: Request):
 
         try:
             preopened_gen, preopened_first = await open_decode(instance_info)
+            if timing.prx_open_decode_done is None:
+                timing.prx_open_decode_done = time.perf_counter()
         except asyncio.CancelledError:
             await _finish_instance(runtime, instance_info, release_prefill_kv=True, status="cancelled")
             request_released = True
@@ -1936,6 +2013,8 @@ async def handle_completions_impl(api: str, request: Request):
         async def generate_stream():
             nonlocal instance_info
             nonlocal request_released
+            if timing.prx_stream_begin is None:
+                timing.prx_stream_begin = time.perf_counter()
             generated_token = ""
             released_kv = False
             retry_count = 0
@@ -1947,12 +2026,22 @@ async def handle_completions_impl(api: str, request: Request):
                 while True:
                     async with aclosing(chunks):
                         if first is not None:
+                            if timing.prx_release_begin is None:
+                                timing.prx_release_begin = time.perf_counter()
                             await runtime.schedule(
                                 "release_prefill_kv", instance_info.prefiller_key, instance_info.prefiller_score
                             )
+                            if timing.prx_release_done is None:
+                                timing.prx_release_done = time.perf_counter()
                             released_kv = True
                         async for event in decode_response_events(first, chunks):
                             timing.observe(event)
+                            if (
+                                timing.trace
+                                and timing.d_first_in is not None
+                                and timing.prx_first_observe is None
+                            ):
+                                timing.prx_first_observe = time.perf_counter()
                             message = event.message
                             if message is None:
                                 yield event.raw

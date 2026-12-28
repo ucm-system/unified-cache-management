@@ -504,6 +504,8 @@ def _record_pd_prefill_done(request: "Request", params: dict) -> int | None:
     logger.debug(
         "ucm_pd_prefill_done request_id=%s ts_ns=%d", request.request_id, done_ns
     )
+    if PD_TRACE:
+        pd_event("p_prefill_done", request.request_id, prefill_done_unix_ns=done_ns)
     # Direct-transfer connectors own their handshake in a mixed deployment.
     return done_ns if params.get("ucm_pd_relay") is True else None
 
@@ -4973,12 +4975,21 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         """Publish one per-request lookup summary and release accumulator state."""
         stats = getattr(self, "_pd_lookup_stats", None)
         entry = stats.pop(request_id, None) if stats is not None else None
+        fawa_totals = getattr(self.connector, "_pd_fawa_lookup_totals", None)
+        fawa_entry = (
+            fawa_totals.pop(request_id, None) if isinstance(fawa_totals, dict) else None
+        )
         if entry is None:
             return
         total_s, calls, defers = entry
         updates: dict[str, float] = {"pd_lookup_total_seconds": max(0.0, total_s)}
         if defers:
             updates["pd_visibility_defer_steps"] = float(defers)
+        hash_ns = int(fawa_entry[0]) if fawa_entry is not None else 0
+        store_ns = int(fawa_entry[1]) if fawa_entry is not None else 0
+        if fawa_entry is not None:
+            updates["pd_lookup_hash_seconds"] = max(0.0, hash_ns / 1e9)
+            updates["pd_lookup_store_seconds"] = max(0.0, store_ns / 1e9)
         ucmmetrics.update_stats(updates)
         if PD_TRACE:
             pd_event(
@@ -4986,6 +4997,8 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
                 request_id,
                 lookup_calls=int(calls),
                 lookup_total_ns=int(round(max(0.0, total_s) * 1e9)),
+                hash_total_ns=hash_ns,
+                store_lookup_total_ns=store_ns,
                 defer_steps=int(defers),
                 parallel=params.get("ucm_pd_parallel_load") is True,
             )
@@ -5057,6 +5070,32 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         Update KVConnector state after block allocation.
         """
         params = getattr(request, "kv_transfer_params", None)
+        trace_start_ns = (
+            time.monotonic_ns()
+            if (PD_TRACE and params and params.get("do_remote_prefill"))
+            else 0
+        )
+        try:
+            self._update_state_after_alloc_inner(
+                request, blocks, num_external_tokens, params
+            )
+        finally:
+            if trace_start_ns:
+                pd_event(
+                    "pd_update_state",
+                    request.request_id,
+                    mono_ns=trace_start_ns,
+                    end_ns=time.monotonic_ns(),
+                    external_tokens=int(num_external_tokens),
+                )
+
+    def _update_state_after_alloc_inner(
+        self,
+        request: "Request",
+        blocks: "KVCacheBlocks",
+        num_external_tokens: int,
+        params: dict | None,
+    ):
         if (
             params
             and params.get("ucm_pd_parallel_load")
@@ -5115,9 +5154,17 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         Args:
             scheduler_output (SchedulerOutput): the scheduler output object.
         """
+        meta_start_ns = time.monotonic_ns() if PD_TRACE else 0
         metadata = self.connector.build_connector_meta(scheduler_output)
         if self._pd_parallel is not None:
             self._pd_parallel.dispatch(metadata, scheduler_output)
+        if meta_start_ns and getattr(metadata, "request_meta", None):
+            pd_event(
+                "pd_build_meta_total",
+                mono_ns=meta_start_ns,
+                end_ns=time.monotonic_ns(),
+                requests=len(metadata.request_meta),
+            )
         if self._classified_prefix_requests is not None:
             self._classified_prefix_requests.difference_update(
                 scheduler_output.finished_req_ids
@@ -5205,7 +5252,25 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             the same.
 
         """
-        self.connector.start_load_kv(forward_context, **kwargs)
+        meta = getattr(self.connector, "_connector_metadata", None)
+        has_loads = bool(
+            PD_TRACE
+            and meta is not None
+            and any(
+                getattr(t, "load_keys", None) or getattr(t, "load_block_ids", None)
+                for t in getattr(meta, "request_meta", {}).values()
+            )
+        )
+        start_ns = time.monotonic_ns() if has_loads else 0
+        try:
+            self.connector.start_load_kv(forward_context, **kwargs)
+        finally:
+            if start_ns:
+                pd_event(
+                    "pd_worker_submit",
+                    mono_ns=start_ns,
+                    end_ns=time.monotonic_ns(),
+                )
 
     @_record_connector_interface_duration
     def wait_for_layer_load(self, layer_name: str) -> None:
@@ -5332,6 +5397,9 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         lookup_stats = getattr(self, "_pd_lookup_stats", None)
         if lookup_stats is not None:
             lookup_stats.clear()
+        fawa_totals = getattr(self.connector, "_pd_fawa_lookup_totals", None)
+        if isinstance(fawa_totals, dict):
+            fawa_totals.clear()
         if self._pd_handoff is not None:
             self._pd_handoff.shutdown()
         self._classified_prefix_requests = None
@@ -5348,6 +5416,14 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
     def update_connector_output(self, connector_output: KVConnectorOutput):
         handoff = self._pd_handoff
         meta = getattr(connector_output, "kv_connector_worker_meta", None)
+        trace_out = bool(
+            PD_TRACE
+            and (
+                getattr(connector_output, "finished_recving", None)
+                or (isinstance(meta, UCMWorkerMetadata) and meta.pd_prefix_done)
+            )
+        )
+        out_start_ns = time.monotonic_ns() if trace_out else 0
         if self._pd_parallel is not None:
             self._pd_parallel.report(
                 connector_output, meta if isinstance(meta, UCMWorkerMetadata) else None
@@ -5358,7 +5434,14 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
                 handoff.outcome(request_id, "failed")
             for request_id, ready_by_rank in meta.pd_ready_by_request.items():
                 handoff.worker_report(request_id, ready_by_rank)
-        return self.connector.update_connector_output(connector_output)
+        result = self.connector.update_connector_output(connector_output)
+        if out_start_ns:
+            pd_event(
+                "pd_update_output_total",
+                mono_ns=out_start_ns,
+                end_ns=time.monotonic_ns(),
+            )
+        return result
 
     @_record_connector_interface_duration
     def clear_connector_metadata(self) -> None:

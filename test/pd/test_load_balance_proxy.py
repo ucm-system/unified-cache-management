@@ -916,3 +916,83 @@ def test_disconnect_closes_both_parallel_requests(monkeypatch):
         assert runtime.scheduler.decoders["decode:8000"].active_tokens == 0
 
     asyncio.run(run())
+
+
+def test_parallel_proxy_fine_grained_stamps_and_hold_metric(monkeypatch, caplog):
+    monkeypatch.setenv("UCM_PD_TRACE", "1")
+    caplog.set_level("INFO", logger="ucm_pd_disaggregation_example")
+    d_ready = asyncio.Event()
+
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            d_ready.set()
+            yield sse({"text": "hi"})
+            yield b'data: {"choices":[],"usage":{}}\n\ndata: [DONE]\n\n'
+
+    async def backend(request):
+        if request.url.host == "prefill":
+            await asyncio.wait_for(d_ready.wait(), 1)
+            await asyncio.sleep(0.03)
+            return httpx.Response(200, json={"usage": {}})
+        return httpx.Response(200, stream=Stream())
+
+    response, scheduler = send_through_proxy(
+        monkeypatch,
+        backend,
+        ucm_pd=True,
+        parallel=True,
+        payload={"prompt": "p", "stream": True, "max_tokens": 4},
+    )
+    assert response.status_code == 200 and "hi" in response.text
+    (line,) = [
+        r.getMessage() for r in caplog.records if "pd_request_timing " in r.getMessage()
+    ]
+    fields = dict(word.split("=", 1) for word in line.split()[1:])
+    assert fields["mode"] == "parallel" and fields["outcome"] == "success"
+    assert float(fields["parallel_hold_ms"]) > 10.0
+    for key in (
+        "proxy_in_ns",
+        "prx_parsed_ns",
+        "prx_pick_p_begin_ns",
+        "prx_pick_p_done_ns",
+        "p_send_ns",
+        "p_reply_ns",
+        "prx_reply_parsed_ns",
+        "prx_build_d_begin_ns",
+        "prx_build_d_done_ns",
+        "prx_pick_d_begin_ns",
+        "prx_pick_d_done_ns",
+        "prx_clients_done_ns",
+        "prx_d_task_started_ns",
+        "d_send_ns",
+        "prx_d_headers_ns",
+        "prx_d_first_raw_ns",
+        "prx_d_first_valid_arrival_ns",
+        "prx_parallel_joined_ns",
+        "prx_open_decode_done_ns",
+        "prx_stream_begin_ns",
+        "prx_release_begin_ns",
+        "prx_release_done_ns",
+        "prx_first_observe_ns",
+        "d_first_in_ns",
+        "first_release_ns",
+    ):
+        assert key in fields, f"missing proxy trace stamp {key}"
+    assert (
+        int(fields["proxy_in_ns"])
+        <= int(fields["prx_parsed_ns"])
+        <= int(fields["prx_pick_p_begin_ns"])
+    )
+    assert int(fields["prx_d_first_valid_arrival_ns"]) <= int(
+        fields["prx_parallel_joined_ns"]
+    )
+    assert (
+        int(fields["prx_release_begin_ns"])
+        <= int(fields["prx_release_done_ns"])
+        <= int(fields["first_release_ns"])
+    )
+    metrics_text = scheduler.render_metrics().decode("utf-8")
+    assert (
+        'pd_proxy_parallel_hold_seconds_count{backend="ucm",outcome="success"} 1.0'
+        in metrics_text
+    )
